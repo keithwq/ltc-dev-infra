@@ -1,0 +1,25 @@
+# Large binary vendor archives & compressed packages
+*.zip
+*.rar
+*.7z
+*.tar.gz
+*.sha256
+
+# Thermal raw frames & local databases
+*.bin
+*.db
+*.sqlite3*
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Python / OS / Editor
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,114 @@
+【S06】逐帧处理与计时
+原文件  src/thermal_kit/analytics/pipeline.py
+当前版本没有 POSTURE_CHANGED 事件。process_frame 为每条轨迹计算当前姿态，随后分别调用床位与跌倒模块。通用事件记录函数不代表存在姿态变化通知。
+阅读时对照时间步长、帧索引、检测数和轨迹数。省略初始化、禁用分支、其他模块调用、其余输出和离线入口。
+原文行号从 1 起算，包含首尾。未列出的行均省略。仅供阅读和引用，不能单独运行。
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L166-L181] ThermalAnalyticsPipeline._compute_dt
+L0166 |     def _compute_dt(self, frame: ThermalFrame, dt_override_s: float | None) -> float:
+L0167 |         if dt_override_s is not None:
+L0168 |             return float(max(0.03, min(2.0, dt_override_s)))
+L0169 |         ts = frame.header.timestamp_ms
+L0170 |         dt = 0.2
+L0171 |         if self._last_ts_ms is not None:
+L0172 |             diff_ms = ts - self._last_ts_ms
+L0173 |             if 20 <= diff_ms <= 5000:
+L0174 |                 dt = diff_ms / 1000.0
+L0175 |             elif self._last_received_at is not None:
+L0176 |                 wall_dt = frame.received_at - self._last_received_at
+L0177 |                 if 0.02 <= wall_dt <= 5.0:
+L0178 |                     dt = wall_dt
+L0179 |         self._last_ts_ms = ts
+L0180 |         self._last_received_at = frame.received_at
+L0181 |         return float(max(0.03, min(1.5, dt)))
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L183-L213] ThermalAnalyticsPipeline._emit_event 与 recent_events
+L0183 |     def _emit_event(
+L0184 |         self,
+L0185 |         *,
+L0186 |         category: str,
+L0187 |         event_type: str,
+L0188 |         severity: str,
+L0189 |         title: str,
+L0190 |         detail: str,
+L0191 |         track_id: int | None = None,
+L0192 |         metrics: dict[str, Any] | None = None,
+L0193 |         frame_index_override: int | None = None,
+L0194 |     ) -> AnalyticsEvent:
+L0195 |         ev = AnalyticsEvent(
+L0196 |             event_id=self._next_event_id,
+L0197 |             timestamp_s=self._elapsed_s,
+L0198 |             frame_index=self._frame_idx if frame_index_override is None else frame_index_override,
+L0199 |             category=category,
+L0200 |             event_type=event_type,
+L0201 |             severity=severity,
+L0202 |             title=title,
+L0203 |             detail=detail,
+L0204 |             track_id=track_id,
+L0205 |             metrics=metrics or {},
+L0206 |         )
+L0207 |         self._next_event_id += 1
+L0208 |         self._events.append(ev)
+L0209 |         return ev
+L0210 | 
+L0211 |     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
+L0212 |         items = list(self._events)[-limit:]
+L0213 |         return [e.to_dict() for e in items]
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L215-L227] ThermalAnalyticsPipeline.process_frame 参数与帧号
+L0215 |     def process_frame(
+L0216 |         self,
+L0217 |         frame: ThermalFrame,
+L0218 |         *,
+L0219 |         frame_index: int | None = None,
+L0220 |         dt_override_s: float | None = None,
+L0221 |         extract_matte: bool = True,
+L0222 |     ) -> dict[str, Any]:
+L0223 |         """Run the full analytics pipeline on one frame and return a JSON-serializable summary."""
+L0224 |         if frame_index is not None:
+L0225 |             self._frame_idx = frame_index
+L0226 |         else:
+L0227 |             self._frame_idx += 1
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L249-L262] process_frame 时间、检测与跟踪
+L0249 |         t0 = time.perf_counter()
+L0250 |         dt_s = self._compute_dt(frame, dt_override_s)
+L0251 |         self._elapsed_s += dt_s
+L0252 |         self._record_integrity(frame, dt_s)
+L0253 | 
+L0254 |         # 1. Human Detection
+L0255 |         detections = self.detector.detect(frame.temp_c, dt_s=dt_s)
+L0256 | 
+L0257 |         # 1b. Person-Only Soft Foreground Matte (reuses detector's t_med, bg & confirmed mask)
+L0258 |         matte_res = self.matte.extract(frame.temp_c, self.detector, detections) if extract_matte else None
+L0259 |         self.last_matte = matte_res
+L0260 | 
+L0261 |         # 2. Multi-Object Tracking
+L0262 |         tracks = self.tracker.update(detections, dt_s=dt_s)
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L265-L266] process_frame 逐轨迹调用 classify_posture
+L0265 |         for tr in tracks:
+L0266 |             tr.posture = classify_posture(tr, self.cfg)
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L269-L273] process_frame 床位和跌倒更新
+L0269 |         # 4. Bed Occupancy State Machine
+L0270 |         bed_summary = self.bed.update(tracks, dt_s=dt_s, emit_fn=self._emit_event)
+L0271 | 
+L0272 |         # 5. Multi-Cue Fall Detection
+L0273 |         fall_summary = self.fall.update(tracks, dt_s=dt_s, emit_fn=self._emit_event)
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L311-L321] process_frame 启用时的输出字段节选
+L0311 |         result = {
+L0312 |             "enabled": True,
+L0313 |             "elapsed_s": round(self._elapsed_s, 2),
+L0314 |             "dt_s": round(dt_s, 3),
+L0315 |             "proc_ms": round(proc_ms, 2),
+L0316 |             "ambient_c": round(self.detector.last_ambient_c, 2),
+L0317 |             "raw_detection_count": len(detections),
+L0318 |             "person_count": len(tracks),
+L0319 |             "tracks": [t.to_dict() for t in tracks],
+L0320 |             "bed": bed_summary,
+L0321 |             "fall": fall_summary,
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L332-L332] process_frame 近期事件字段
+L0332 |             "recent_events": self.recent_events(12),

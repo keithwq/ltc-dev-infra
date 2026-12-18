@@ -1,0 +1,73 @@
+【S02】几何与默认值
+原文件  src/thermal_kit/analytics/config.py
+阅读用途  核对床区坐标和检测、跟踪、床位、跌倒默认值。省去序列化、持久化、其他参数和类说明。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S02 | src/thermal_kit/analytics/config.py | L13-L27] BedROI.normalized 与字段
+L0013 | @dataclass
+L0014 | class BedROI:
+L0015 |     """Calibrated bed zone in 160x120 sensor pixel coordinates (inclusive bounds)."""
+L0016 | 
+L0017 |     x0: int
+L0018 |     y0: int
+L0019 |     x1: int
+L0020 |     y1: int
+L0021 | 
+L0022 |     def normalized(self) -> "BedROI":
+L0023 |         lx0 = max(0, min(WIDTH - 1, int(min(self.x0, self.x1))))
+L0024 |         lx1 = max(0, min(WIDTH - 1, int(max(self.x0, self.x1))))
+L0025 |         ly0 = max(0, min(HEIGHT - 1, int(min(self.y0, self.y1))))
+L0026 |         ly1 = max(0, min(HEIGHT - 1, int(max(self.y0, self.y1))))
+L0027 |         return BedROI(lx0, ly0, lx1, ly1)
+
+[S02 | src/thermal_kit/analytics/config.py | L67-L68] AnalyticsConfig 声明
+L0067 | @dataclass
+L0068 | class AnalyticsConfig:
+
+[S02 | src/thermal_kit/analytics/config.py | L71-L116] AnalyticsConfig 默认参数
+L0071 |     enabled: bool = True
+L0072 | 
+L0073 |     # Mounting & Scene Geometry
+L0074 |     mount_mode: str = "side_angled"  # "side_angled" | "top_down"
+L0075 |     bed_roi: BedROI | None = None
+L0076 |     floor_zone_y_ratio: float = 0.62  # In side_angled view, bottom >= 62% of height is floor region
+L0077 | 
+L0078 |     # Physics-aware Human Detector
+L0079 |     human_temp_min_c: float = 22.0
+L0080 |     human_temp_max_c: float = 41.5
+L0081 |     head_core_min_c: float = 28.6
+L0082 |     bed_blanket_core_min_c: float = 26.5
+L0083 |     delta_bg_thresh_c: float = 2.0
+L0084 |     min_blob_area: int = 28
+L0085 |     max_blob_area: int = 12500
+L0086 |     split_min_area: int = 520
+L0087 |     min_head_sep_px: int = 22
+L0088 |     head_valley_drop_c: float = 1.8
+L0089 |     bg_warmup_s: float = 3.0
+L0090 |     bg_alpha_steady: float = 0.012
+L0091 |     static_fixture_age_s: float = 10.0
+L0092 |     contour_filter_enabled: bool = True
+L0093 |     min_contour_score: float = 0.42
+L0094 | 
+L0095 |     # Multi-Object Tracker
+L0096 |     track_max_dist_px: float = 32.0
+L0097 |     track_min_confirm_frames: int = 3
+L0098 |     track_max_lost_s: float = 0.85
+L0099 |     trajectory_max_points: int = 36
+L0100 | 
+L0101 |     # Bed Occupancy State Machine
+L0102 |     bed_enter_overlap: float = 0.34
+L0103 |     bed_exit_overlap: float = 0.14
+L0104 |     bed_edge_overlap: float = 0.18
+L0105 |     bed_debounce_s: float = 1.0
+L0106 | 
+L0107 |     # Fall Detection (Multi-Cue Temporal)
+L0108 |     fall_enabled: bool = True
+L0109 |     fall_drop_vy_px_s: float = 22.0       # Downward velocity threshold in side_angled view
+L0110 |     fall_height_drop_ratio: float = 0.66  # Current bbox height <= 66% of pre-fall upright height
+L0111 |     fall_aspect_lying: float = 1.15       # w/h >= 1.15 considered horizontal/collapsed
+L0112 |     fall_angle_lying_deg: float = 52.0    # Principal axis tilt from vertical
+L0113 |     fall_immobility_px_s: float = 5.5     # Low motion speed post-fall
+L0114 |     fall_confirm_s: float = 1.6           # Must stay collapsed/immobile for confirm duration
+L0115 |     fall_recovery_s: float = 2.0          # Continuous upright duration to clear fall alarm
+L0116 |     fall_score_threshold: float = 0.62    # Combined multi-cue threshold

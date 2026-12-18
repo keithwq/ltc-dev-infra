@@ -1,0 +1,439 @@
+【S05】四姿态与跌倒
+原文件  src/thermal_kit/analytics/behavior.py
+阅读用途  核查分类顺序、床位防抖以及每条轨迹的跌倒条件。省去床位后续转换、其他引擎和部分提示文案。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S05 | src/thermal_kit/analytics/behavior.py | L57-L89] classify_posture
+L0057 | def classify_posture(track: Track, cfg: AnalyticsConfig) -> str:
+L0058 |     """Classify a tracked person's posture in sensor space."""
+L0059 |     if cfg.bed_roi is not None and track.bed_overlap >= cfg.bed_enter_overlap:
+L0060 |         # In side view, sitting upright on the edge of the bed has low aspect and small tilt
+L0061 |         if (
+L0062 |             cfg.mount_mode == "side_angled"
+L0063 |             and track.aspect_ratio < 0.78
+L0064 |             and track.orientation_deg < 34.0
+L0065 |             and track.bed_overlap < 0.68
+L0066 |         ):
+L0067 |             return "SITTING"
+L0068 |         return "LYING_IN_BED"
+L0069 | 
+L0070 |     if cfg.mount_mode == "top_down":
+L0071 |         elong = max(track.aspect_ratio, 1.0 / max(0.05, track.aspect_ratio))
+L0072 |         if elong >= 1.55 and track.area >= 420:
+L0073 |             return "LYING_FLOOR"
+L0074 |         return "STANDING"
+L0075 | 
+L0076 |     # Side / angled view
+L0077 |     bottom_ratio = track.y1 / float(HEIGHT)
+L0078 |     cy_ratio = track.cy / float(HEIGHT)
+L0079 |     if (
+L0080 |         (track.aspect_ratio >= cfg.fall_aspect_lying or track.orientation_deg >= cfg.fall_angle_lying_deg)
+L0081 |         and bottom_ratio >= cfg.floor_zone_y_ratio - 0.04
+L0082 |         and cy_ratio >= cfg.floor_zone_y_ratio - 0.18
+L0083 |     ):
+L0084 |         return "LYING_FLOOR"
+L0085 | 
+L0086 |     if track.aspect_ratio <= 0.88 and track.orientation_deg <= 42.0:
+L0087 |         return "STANDING"
+L0088 | 
+L0089 |     return "SITTING"
+
+[S05 | src/thermal_kit/analytics/behavior.py | L176-L237] BedOccupancyEngine.update 候选与防抖门槛
+L0176 |     def update(
+L0177 |         self,
+L0178 |         tracks: list[Track],
+L0179 |         dt_s: float,
+L0180 |         emit_fn,
+L0181 |     ) -> dict[str, Any]:
+L0182 |         self.monitored_total_s += dt_s
+L0183 | 
+L0184 |         if self.cfg.bed_roi is None:
+L0185 |             self.state = "NO_BED_ROI"
+L0186 |             return self.summary()
+L0187 | 
+L0188 |         # Update per-track bed timers
+L0189 |         for tr in tracks:
+L0190 |             if tr.bed_overlap >= self.cfg.bed_enter_overlap:
+L0191 |                 tr.in_bed_total_s += dt_s
+L0192 |                 tr.ever_in_bed = True
+L0193 |             elif tr.bed_overlap < self.cfg.bed_exit_overlap:
+L0194 |                 tr.out_bed_total_s += dt_s
+L0195 | 
+L0196 |         # Determine instantaneous candidate bed state using hysteresis
+L0197 |         patient_tracks = [t for t in tracks if t.role == "PATIENT"]
+L0198 |         primary = patient_tracks[0] if patient_tracks else (tracks[0] if tracks else None)
+L0199 | 
+L0200 |         if not tracks or primary is None:
+L0201 |             raw_state = "EMPTY"
+L0202 |         else:
+L0203 |             ov = primary.bed_overlap
+L0204 |             # Hysteresis on exiting bed
+L0205 |             in_bed_thresh = self.cfg.bed_exit_overlap if self.state == "IN_BED" else self.cfg.bed_enter_overlap
+L0206 |             if ov >= in_bed_thresh:
+L0207 |                 if (
+L0208 |                     self.cfg.mount_mode == "side_angled"
+L0209 |                     and primary.posture == "SITTING"
+L0210 |                     and ov < 0.65
+L0211 |                 ):
+L0212 |                     raw_state = "BED_EDGE"
+L0213 |                 else:
+L0214 |                     raw_state = "IN_BED"
+L0215 |             elif ov >= self.cfg.bed_edge_overlap:
+L0216 |                 raw_state = "BED_EDGE"
+L0217 |             else:
+L0218 |                 # Also check if any OTHER confirmed track is in bed (in case role swapped briefly)
+L0219 |                 if any(t.bed_overlap >= self.cfg.bed_enter_overlap for t in tracks):
+L0220 |                     raw_state = "IN_BED"
+L0221 |                 else:
+L0222 |                     raw_state = "OUT_OF_BED"
+L0223 | 
+L0224 |         # Debounce transitions so 1-frame noise never causes spurious bed-exit alarms
+L0225 |         if raw_state == self.state:
+L0226 |             self._pending_state = None
+L0227 |             self._pending_s = 0.0
+L0228 |             self.state_duration_s += dt_s
+L0229 |         else:
+L0230 |             if self._pending_state == raw_state:
+L0231 |                 self._pending_s += dt_s
+L0232 |             else:
+L0233 |                 self._pending_state = raw_state
+L0234 |                 self._pending_s = dt_s
+L0235 | 
+L0236 |             # Allow quicker entry into IN_BED/EMPTY on cold start, full debounce on state flips
+L0237 |             req_s = 0.35 if (self.state == "EMPTY" and self.monitored_total_s < 2.0) else self.cfg.bed_debounce_s
+
+[S05 | src/thermal_kit/analytics/behavior.py | L363-L374] _FallTrackMem
+L0363 | @dataclass
+L0364 | class _FallTrackMem:
+L0365 |     state: str = "NORMAL"          # NORMAL | FALL_SUSPECTED | FALL_CONFIRMED
+L0366 |     suspected_s: float = 0.0
+L0367 |     immobile_s: float = 0.0
+L0368 |     recovery_s: float = 0.0
+L0369 |     peak_descent_score: float = 0.0
+L0370 |     peak_drop_vy: float = 0.0
+L0371 |     pre_aspect: float = 0.6
+L0372 |     pre_height: float = 40.0
+L0373 |     ever_upright_or_bed: bool = False
+L0374 |     confirmed_count: int = 0
+
+[S05 | src/thermal_kit/analytics/behavior.py | L377-L425] FallDetector 初始化、reset、update_config、update
+L0377 | class FallDetector:
+L0378 |     """Multi-cue temporal fall detector with Bed-ROI exclusion and post-fall immobility confirmation."""
+L0379 | 
+L0380 |     def __init__(self, config: AnalyticsConfig) -> None:
+L0381 |         self.cfg = config
+L0382 |         self._mem: dict[int, _FallTrackMem] = {}
+L0383 |         self.confirmed_falls_total: int = 0
+L0384 | 
+L0385 |     def reset(self) -> None:
+L0386 |         self._mem.clear()
+L0387 |         self.confirmed_falls_total = 0
+L0388 | 
+L0389 |     def update_config(self, config: AnalyticsConfig) -> None:
+L0390 |         self.cfg = config
+L0391 | 
+L0392 |     def update(self, tracks: list[Track], dt_s: float, emit_fn) -> dict[str, Any]:
+L0393 |         active_ids = {t.track_id for t in tracks}
+L0394 |         for stale_id in [tid for tid in self._mem if tid not in active_ids]:
+L0395 |             del self._mem[stale_id]
+L0396 | 
+L0397 |         overall_state = "NORMAL"
+L0398 |         max_conf = 0.0
+L0399 |         active_fall_tracks: list[int] = []
+L0400 | 
+L0401 |         for tr in tracks:
+L0402 |             if not self.cfg.fall_enabled:
+L0403 |                 tr.fall_state = "NORMAL"
+L0404 |                 tr.fall_confidence = 0.0
+L0405 |                 tr.fall_cues = {}
+L0406 |                 continue
+L0407 | 
+L0408 |             mem = self._mem.setdefault(tr.track_id, _FallTrackMem())
+L0409 |             self._eval_track(tr, mem, dt_s, emit_fn)
+L0410 | 
+L0411 |             if tr.fall_state == "FALL_CONFIRMED":
+L0412 |                 overall_state = "FALL_CONFIRMED"
+L0413 |                 active_fall_tracks.append(tr.track_id)
+L0414 |             elif tr.fall_state == "FALL_SUSPECTED" and overall_state != "FALL_CONFIRMED":
+L0415 |                 overall_state = "FALL_SUSPECTED"
+L0416 |                 active_fall_tracks.append(tr.track_id)
+L0417 |             if tr.fall_confidence > max_conf:
+L0418 |                 max_conf = tr.fall_confidence
+L0419 | 
+L0420 |         return {
+L0421 |             "state": overall_state,
+L0422 |             "max_confidence": round(max_conf, 2),
+L0423 |             "active_track_ids": active_fall_tracks,
+L0424 |             "confirmed_falls_total": self.confirmed_falls_total,
+L0425 |         }
+
+[S05 | src/thermal_kit/analytics/behavior.py | L427-L495] FallDetector._eval_track 床区排除与时间窗
+L0427 |     def _eval_track(self, tr: Track, mem: _FallTrackMem, dt_s: float, emit_fn) -> None:
+L0428 |         # Track whether this person was ever seen upright or on bed (guards against static floor warm objects)
+L0429 |         if tr.aspect_ratio < 0.92 or tr.orientation_deg < 40.0 or tr.bed_overlap >= 0.25:
+L0430 |             mem.ever_upright_or_bed = True
+L0431 | 
+L0432 |         # 1. Bed ROI Exclusion: lying in bed is NEVER a fall!
+L0433 |         if self.cfg.bed_roi is not None and tr.bed_overlap >= 0.35:
+L0434 |             if mem.state == "FALL_CONFIRMED":
+L0435 |                 emit_fn(
+L0436 |                     category="fall",
+L0437 |                     event_type="FALL_RECOVERED",
+L0438 |                     severity="ok",
+L0439 |                     title="跌倒预警解除（已回到床区）",
+L0440 |                     detail=f"目标 ID#{tr.track_id} 已回到床区，跌倒状态解除",
+L0441 |                     track_id=tr.track_id,
+L0442 |                 )
+L0443 |             mem.state = "NORMAL"
+L0444 |             mem.suspected_s = 0.0
+L0445 |             mem.immobile_s = 0.0
+L0446 |             mem.recovery_s = 0.0
+L0447 |             mem.peak_descent_score = 0.0
+L0448 |             tr.fall_state = "NORMAL"
+L0449 |             tr.fall_confidence = 0.0
+L0450 |             tr.fall_cues = {"excluded_in_bed": True}
+L0451 |             return
+L0452 | 
+L0453 |         # 2. Extract pre-fall kinematics from sliding history window [t-3.0s .. t-0.3s]
+L0454 |         now_t = tr.history[-1].t_s if tr.history else tr.last_seen_s
+L0455 |         pre_samples = [s for s in tr.history if 0.25 <= (now_t - s.t_s) <= 3.2]
+L0456 |         recent_samples = [s for s in tr.history if (now_t - s.t_s) <= 1.2]
+L0457 | 
+L0458 |         if pre_samples:
+L0459 |             pre_max_h = max(s.height for s in pre_samples)
+L0460 |             pre_min_aspect = min(s.aspect_ratio for s in pre_samples)
+L0461 |             pre_min_y0 = min(s.y0 for s in pre_samples)
+L0462 |             pre_min_cy = min(s.cy for s in pre_samples)
+L0463 |             pre_min_head_y = min(s.head_y for s in pre_samples)
+L0464 |             pre_min_area = min(s.area for s in pre_samples)
+L0465 |             was_upright_or_bed = (
+L0466 |                 pre_min_aspect < 0.94
+L0467 |                 or any(s.orientation_deg < 42.0 for s in pre_samples)
+L0468 |                 or any(s.bed_overlap >= 0.22 for s in pre_samples)
+L0469 |             )
+L0470 |         else:
+L0471 |             pre_max_h = tr.height
+L0472 |             pre_min_aspect = tr.aspect_ratio
+L0473 |             pre_min_y0 = tr.y0
+L0474 |             pre_min_cy = tr.cy
+L0475 |             pre_min_head_y = tr.head_y
+L0476 |             pre_min_area = tr.area
+L0477 |             was_upright_or_bed = mem.ever_upright_or_bed
+L0478 | 
+L0479 |         peak_vy = max((s.vy_px_s for s in recent_samples), default=tr.vy)
+L0480 |         avg_recent_speed = (
+L0481 |             sum(s.speed_px_s for s in recent_samples[-5:]) / max(1, len(recent_samples[-5:]))
+L0482 |             if recent_samples
+L0483 |             else tr.speed_px_s
+L0484 |         )
+L0485 |         # Also compute net displacement over last ~0.8s (more noise-immune than instantaneous speed)
+L0486 |         disp_samples = [s for s in tr.history if (now_t - s.t_s) <= 0.9]
+L0487 |         if len(disp_samples) >= 2:
+L0488 |             span_t = max(0.15, disp_samples[-1].t_s - disp_samples[0].t_s)
+L0489 |             net_speed = math.hypot(
+L0490 |                 disp_samples[-1].cx - disp_samples[0].cx,
+L0491 |                 disp_samples[-1].cy - disp_samples[0].cy,
+L0492 |             ) / span_t
+L0493 |         else:
+L0494 |             net_speed = tr.speed_px_s
+L0495 |         eff_speed = min(avg_recent_speed, net_speed * 1.25)
+
+[S05 | src/thermal_kit/analytics/behavior.py | L497-L569] FallDetector._eval_track 两种机位线索
+L0497 |         # 3. Compute the 4 transparent physical fall cues
+L0498 |         if self.cfg.mount_mode == "side_angled":
+L0499 |             # Guard: a person whose silhouette is cropped at the bottom border BOTH before and now
+L0500 |             # with small vertical drop is merely close to the camera (upper torso view), NOT falling!
+L0501 |             border_cropped_before = bool(pre_samples) and all(s.y1 >= HEIGHT - 3 for s in pre_samples[-4:])
+L0502 |             border_cropped_now = tr.y1 >= HEIGHT - 3
+L0503 | 
+L0504 |             # Cue A: True downward drop of centroid & head (not just bbox-bottom flicker)
+L0505 |             vy_cue = max(0.0, min(1.0, peak_vy / max(1.0, self.cfg.fall_drop_vy_px_s)))
+L0506 |             cy_drop_px = tr.cy - pre_min_cy
+L0507 |             head_drop_px = tr.head_y - pre_min_head_y
+L0508 |             cy_drop = cy_drop_px / max(16.0, pre_max_h * 0.45)
+L0509 |             head_drop = head_drop_px / max(18.0, pre_max_h * 0.55)
+L0510 |             # Require genuine downward travel of body/head (at least 12px centroid or 16px head drop)
+L0511 |             if cy_drop_px < 12.0 and head_drop_px < 16.0:
+L0512 |                 inst_descent = 0.0
+L0513 |             elif border_cropped_before and border_cropped_now and cy_drop_px < 22.0 and head_drop_px < 24.0:
+L0514 |                 inst_descent = 0.0
+L0515 |             else:
+L0516 |                 inst_descent = max(
+L0517 |                     0.5 * vy_cue + 0.5 * min(1.0, max(0.0, cy_drop)),
+L0518 |                     min(1.0, max(0.0, 0.5 * (cy_drop + head_drop))),
+L0519 |                 )
+L0520 | 
+L0521 |             # Cue B: Posture collapse — MUST actually be horizontal/collapsed (never upright aspect < 1.05!)
+L0522 |             aspect_cue = max(0.0, min(1.0, (tr.aspect_ratio - 0.95) / max(0.15, self.cfg.fall_aspect_lying - 0.95)))
+L0523 |             angle_cue = max(0.0, min(1.0, (tr.orientation_deg - 42.0) / max(10.0, self.cfg.fall_angle_lying_deg - 42.0)))
+L0524 |             h_ratio = tr.height / float(max(1, pre_max_h))
+L0525 |             height_collapse_cue = (
+L0526 |                 max(0.0, min(1.0, (0.90 - h_ratio) / max(0.12, 0.90 - self.cfg.fall_height_drop_ratio)))
+L0527 |                 if pre_max_h >= 24
+L0528 |                 else 0.0
+L0529 |             )
+L0530 |             if tr.aspect_ratio < 1.05 and tr.orientation_deg < 50.0:
+L0531 |                 # Visually upright silhouette -> never horizontal collapsed posture!
+L0532 |                 posture_score = 0.0
+L0533 |             else:
+L0534 |                 geom_flat = 0.60 * aspect_cue + 0.40 * angle_cue
+L0535 |                 posture_score = 0.65 * geom_flat + 0.35 * height_collapse_cue
+L0536 | 
+L0537 |             # Cue C: Floor zone presence (lower region of side-angled view)
+L0538 |             # A close-up seated/standing person whose upper torso fills >44% of frame height
+L0539 |             # while cropped at the bottom border (y1 >= HEIGHT-3) is NOT lying flat on a floor!
+L0540 |             bottom_ratio = tr.y1 / float(HEIGHT)
+L0541 |             top_ratio = tr.y0 / float(HEIGHT)
+L0542 |             cy_ratio = tr.cy / float(HEIGHT)
+L0543 |             height_ratio = tr.height / float(HEIGHT)
+L0544 |             floor_y = self.cfg.floor_zone_y_ratio
+L0545 |             if height_ratio > 0.44 or (border_cropped_now and top_ratio < 0.48):
+L0546 |                 floor_score = 0.0
+L0547 |             else:
+L0548 |                 bot_cue = max(0.0, min(1.0, (bottom_ratio - (floor_y - 0.06)) / 0.14))
+L0549 |                 cy_cue = max(0.0, min(1.0, (cy_ratio - (floor_y - 0.08)) / 0.16))
+L0550 |                 top_cue = max(0.0, min(1.0, (top_ratio - 0.44) / 0.18))
+L0551 |                 floor_score = 0.40 * bot_cue + 0.35 * cy_cue + 0.25 * top_cue
+L0552 |         else:
+L0553 |             # Top-down mount mode: fall = sudden silhouette expansion & elongation outside bed
+L0554 |             elong = max(tr.aspect_ratio, 1.0 / max(0.05, tr.aspect_ratio))
+L0555 |             pre_elong = max(pre_min_aspect, 1.0 / max(0.05, pre_min_aspect)) if pre_samples else 1.0
+L0556 |             area_exp = (tr.area / float(max(1, pre_min_area))) - 1.0
+L0557 |             inst_descent = max(0.0, min(1.0, area_exp / 0.55))
+L0558 |             posture_score = max(0.0, min(1.0, (elong - 1.25) / 0.50))
+L0559 |             if pre_elong > 1.55 and mem.state == "NORMAL":
+L0560 |                 posture_score *= 0.5  # Already elongated before; require transition
+L0561 |             floor_score = 1.0 if tr.bed_overlap < 0.15 else 0.0
+L0562 | 
+L0563 |         is_upright_now = (
+L0564 |             (tr.aspect_ratio < 0.90 and tr.orientation_deg < 44.0)
+L0565 |             if self.cfg.mount_mode == "side_angled"
+L0566 |             else (max(tr.aspect_ratio, 1.0 / max(0.05, tr.aspect_ratio)) < 1.32)
+L0567 |         )
+L0568 |         is_collapsed_now = posture_score >= 0.55 and floor_score >= 0.50
+L0569 |         is_immobile_now = eff_speed <= self.cfg.fall_immobility_px_s
+
+[S05 | src/thermal_kit/analytics/behavior.py | L571-L630] FallDetector._eval_track 疑似、撤销与确认
+L0571 |         # 4. State machine transitions (require stable non-occluded track to enter FALL_SUSPECTED)
+L0572 |         if mem.state == "NORMAL":
+L0573 |             impact_score = 0.38 * inst_descent + 0.37 * posture_score + 0.25 * floor_score
+L0574 |             stable_track = tr.hits >= 6 and tr.missed_frames == 0 and len(pre_samples) >= 2
+L0575 |             if stable_track and was_upright_or_bed and inst_descent >= 0.48 and is_collapsed_now and impact_score >= 0.56:
+L0576 |                 mem.state = "FALL_SUSPECTED"
+L0577 |                 mem.suspected_s = dt_s
+L0578 |                 mem.immobile_s = dt_s if is_immobile_now else 0.0
+L0579 |                 mem.recovery_s = 0.0
+L0580 |                 mem.peak_descent_score = inst_descent
+L0581 |                 mem.peak_drop_vy = peak_vy
+L0582 |                 mem.pre_aspect = pre_min_aspect
+L0583 |                 mem.pre_height = float(pre_max_h)
+L0584 |                 emit_fn(
+L0585 |                     category="fall",
+L0586 |                     event_type="FALL_SUSPECTED",
+L0587 |                     severity="warn",
+L0588 |                     title="疑似跌倒（进入倒地滞留确认）",
+L0589 |                     detail=f"目标 ID#{tr.track_id} 出现快速下坠与水平倒地姿态（下坠评分 {inst_descent:.2f}，姿态 {posture_score:.2f}）",
+L0590 |                     track_id=tr.track_id,
+L0591 |                     metrics={
+L0592 |                         "descent_score": round(inst_descent, 2),
+L0593 |                         "posture_score": round(posture_score, 2),
+L0594 |                         "floor_score": round(floor_score, 2),
+L0595 |                         "aspect_ratio": round(tr.aspect_ratio, 2),
+L0596 |                     },
+L0597 |                 )
+L0598 | 
+L0599 |         elif mem.state == "FALL_SUSPECTED":
+L0600 |             mem.suspected_s += dt_s
+L0601 |             mem.peak_descent_score = max(mem.peak_descent_score, inst_descent)
+L0602 |             mem.peak_drop_vy = max(mem.peak_drop_vy, peak_vy)
+L0603 | 
+L0604 |             if is_upright_now or floor_score < 0.25:
+L0605 |                 # False alarm (e.g., bent down to pick up slippers and stood back up)
+L0606 |                 mem.state = "NORMAL"
+L0607 |                 mem.suspected_s = 0.0
+L0608 |                 mem.immobile_s = 0.0
+L0609 |                 mem.peak_descent_score = 0.0
+L0610 |             else:
+L0611 |                 if is_collapsed_now and is_immobile_now:
+L0612 |                     mem.immobile_s += dt_s
+L0613 |                 elif is_collapsed_now:
+L0614 |                     mem.immobile_s = max(0.0, mem.immobile_s - dt_s * 0.25)
+L0615 | 
+L0616 |                 immob_score = min(1.0, mem.immobile_s / max(0.3, self.cfg.fall_confirm_s))
+L0617 |                 total_conf = (
+L0618 |                     0.28 * mem.peak_descent_score
+L0619 |                     + 0.28 * posture_score
+L0620 |                     + 0.18 * floor_score
+L0621 |                     + 0.26 * immob_score
+L0622 |                 )
+L0623 |                 if mem.immobile_s >= self.cfg.fall_confirm_s and total_conf >= self.cfg.fall_score_threshold:
+L0624 |                     mem.state = "FALL_CONFIRMED"
+L0625 |                     mem.confirmed_count += 1
+L0626 |                     self.confirmed_falls_total += 1
+L0627 |                     emit_fn(
+L0628 |                         category="fall",
+L0629 |                         event_type="FALL_CONFIRMED",
+L0630 |                         severity="critical",
+
+[S05 | src/thermal_kit/analytics/behavior.py | L636-L673] FallDetector._eval_track 确认指标、超时与恢复
+L0636 |                         track_id=tr.track_id,
+L0637 |                         metrics={
+L0638 |                             "confidence": round(total_conf, 2),
+L0639 |                             "immobile_s": round(mem.immobile_s, 1),
+L0640 |                             "descent_score": round(mem.peak_descent_score, 2),
+L0641 |                             "posture_score": round(posture_score, 2),
+L0642 |                             "floor_score": round(floor_score, 2),
+L0643 |                             "pre_aspect": round(mem.pre_aspect, 2),
+L0644 |                             "post_aspect": round(tr.aspect_ratio, 2),
+L0645 |                         },
+L0646 |                     )
+L0647 |                 elif mem.suspected_s > self.cfg.fall_confirm_s * 3.5 and mem.immobile_s < self.cfg.fall_confirm_s * 0.5:
+L0648 |                     # Person is moving actively on floor (e.g., exercising/crawling), don't stay stuck in suspected forever
+L0649 |                     mem.state = "NORMAL"
+L0650 |                     mem.suspected_s = 0.0
+L0651 |                     mem.immobile_s = 0.0
+L0652 | 
+L0653 |         elif mem.state == "FALL_CONFIRMED":
+L0654 |             if is_upright_now:
+L0655 |                 mem.recovery_s += dt_s
+L0656 |                 if mem.recovery_s >= self.cfg.fall_recovery_s:
+L0657 |                     mem.state = "NORMAL"
+L0658 |                     mem.suspected_s = 0.0
+L0659 |                     mem.immobile_s = 0.0
+L0660 |                     mem.recovery_s = 0.0
+L0661 |                     mem.peak_descent_score = 0.0
+L0662 |                     emit_fn(
+L0663 |                         category="fall",
+L0664 |                         event_type="FALL_RECOVERED",
+L0665 |                         severity="ok",
+L0666 |                         title="跌倒告警恢复（目标已自行站起）",
+L0667 |                         detail=f"目标 ID#{tr.track_id} 已连续直立恢复 {self.cfg.fall_recovery_s:.1f}s",
+L0668 |                         track_id=tr.track_id,
+L0669 |                     )
+L0670 |             else:
+L0671 |                 mem.recovery_s = 0.0
+L0672 |                 if is_immobile_now:
+L0673 |                     mem.immobile_s += dt_s
+
+[S05 | src/thermal_kit/analytics/behavior.py | L675-L695] FallDetector._eval_track 输出分数与线索
+L0675 |         # Final confidence & cue snapshot
+L0676 |         immob_score = min(1.0, mem.immobile_s / max(0.3, self.cfg.fall_confirm_s))
+L0677 |         eff_descent = mem.peak_descent_score if mem.state != "NORMAL" else inst_descent
+L0678 |         total_conf = (
+L0679 |             0.28 * eff_descent
+L0680 |             + 0.28 * posture_score
+L0681 |             + 0.18 * floor_score
+L0682 |             + 0.26 * immob_score
+L0683 |         )
+L0684 |         if mem.state == "NORMAL":
+L0685 |             total_conf = min(total_conf, 0.45)
+L0686 | 
+L0687 |         tr.fall_state = mem.state
+L0688 |         tr.fall_confidence = float(min(0.99, max(0.0, total_conf)))
+L0689 |         tr.fall_cues = {
+L0690 |             "descent": round(eff_descent, 2),
+L0691 |             "posture": round(posture_score, 2),
+L0692 |             "floor": round(floor_score, 2),
+L0693 |             "immobility": round(immob_score, 2),
+L0694 |             "immobile_s": round(mem.immobile_s, 1),
+L0695 |         }

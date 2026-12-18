@@ -1,0 +1,180 @@
+【S07】合成场景
+原文件  src/thermal_kit/analytics/simulator.py
+阅读用途  只读合成几何、噪声、编码和跌倒脚本。省去带实例标识的注释、其他场景、无关参数、落盘逻辑。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S07 | src/thermal_kit/analytics/simulator.py | L21-L21] DEFAULT_SCENARIO_BED 合成床区
+L0021 | DEFAULT_SCENARIO_BED = BedROI(x0=12, y0=54, x1=76, y1=108)
+
+[S07 | src/thermal_kit/analytics/simulator.py | L24-L55] SimPerson 与 _draw_ellipse
+L0024 | @dataclass(slots=True)
+L0025 | class SimPerson:
+L0026 |     """Articulated 2D thermal body model (head + torso) in 160x120 sensor space."""
+L0027 | 
+L0028 |     cx: float
+L0029 |     cy: float
+L0030 |     posture: str = "standing"   # "standing" | "sitting" | "lying_h" | "falling"
+L0031 |     scale: float = 1.0
+L0032 |     head_temp_c: float = 34.4
+L0033 |     torso_temp_c: float = 27.2
+L0034 |     blanket_cover: bool = False  # Simulates quilt attenuation on bedridden torso
+L0035 | 
+L0036 | 
+L0037 | def _draw_ellipse(
+L0038 |     canvas: np.ndarray,
+L0039 |     yy: np.ndarray,
+L0040 |     xx: np.ndarray,
+L0041 |     cx: float,
+L0042 |     cy: float,
+L0043 |     rx: float,
+L0044 |     ry: float,
+L0045 |     temp_c: float,
+L0046 |     edge_soft: float = 0.25,
+L0047 | ) -> None:
+L0048 |     d2 = ((xx - cx) / max(1.0, rx)) ** 2 + ((yy - cy) / max(1.0, ry)) ** 2
+L0049 |     inside = d2 <= 1.0
+L0050 |     if not np.any(inside):
+L0051 |         return
+L0052 |     # Soft thermal falloff near silhouette edge (realistic LWIR blur & clothing margin)
+L0053 |     profile = np.clip(1.0 - edge_soft * d2[inside], 0.55, 1.0)
+L0054 |     target = canvas[inside] + (temp_c - canvas[inside]) * profile
+L0055 |     canvas[inside] = np.maximum(canvas[inside], target)
+
+[S07 | src/thermal_kit/analytics/simulator.py | L58-L78] render_synthetic_temp_frame 背景
+L0058 | def render_synthetic_temp_frame(
+L0059 |     persons: list[SimPerson],
+L0060 |     *,
+L0061 |     ambient_c: float = 19.0,
+L0062 |     bed_roi: BedROI = DEFAULT_SCENARIO_BED,
+L0063 |     include_ceiling_lamp: bool = True,
+L0064 |     rng: np.random.Generator | None = None,
+L0065 | ) -> np.ndarray:
+L0066 |     """Synthesize a realistic 160x120 float32 Celsius MI1602 frame."""
+L0067 |     if rng is None:
+L0068 |         rng = np.random.default_rng(42)
+L0069 | 
+L0070 |     yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
+L0071 | 
+L0072 |     # 1. Room background with subtle vertical wall/floor thermal gradient
+L0073 |     img = np.full((HEIGHT, WIDTH), ambient_c, dtype=np.float32)
+L0074 |     img += (yy / HEIGHT - 0.5) * 1.4 + (xx / WIDTH - 0.5) * 0.6
+L0075 | 
+L0076 |     # Subtle bed frame / mattress slightly cooler/warmer outline
+L0077 |     b = bed_roi.normalized()
+L0078 |     img[b.y0 : b.y1 + 1, b.x0 : b.x1 + 1] += 0.6
+
+[S07 | src/thermal_kit/analytics/simulator.py | L81-L110] render_synthetic_temp_frame 灯、人物与噪声
+L0081 |     if include_ceiling_lamp:
+L0082 |         lamp_mask = (yy >= 6) & (yy <= 22) & (xx >= 118) & (xx <= 144)
+L0083 |         lamp_d = ((xx - 131.0) / 13.0) ** 2 + ((yy - 14.0) / 8.0) ** 2
+L0084 |         img[lamp_mask] = np.maximum(img[lamp_mask], ambient_c + 6.5 * np.exp(-0.7 * lamp_d[lamp_mask]))
+L0085 | 
+L0086 |     # 3. Render articulated thermal humans
+L0087 |     for p in persons:
+L0088 |         s = p.scale
+L0089 |         torso_t = p.torso_temp_c - (2.2 if p.blanket_cover else 0.0)
+L0090 |         if p.posture == "standing":
+L0091 |             # Upright torso + arms + warm head at top
+L0092 |             _draw_ellipse(img, yy, xx, p.cx, p.cy + 6 * s, 9.5 * s, 19.0 * s, torso_t, 0.28)
+L0093 |             _draw_ellipse(img, yy, xx, p.cx, p.cy - 15 * s, 6.2 * s, 7.2 * s, p.head_temp_c, 0.18)
+L0094 |         elif p.posture == "sitting":
+L0095 |             _draw_ellipse(img, yy, xx, p.cx, p.cy + 4 * s, 10.5 * s, 13.0 * s, torso_t, 0.28)
+L0096 |             _draw_ellipse(img, yy, xx, p.cx, p.cy - 11 * s, 6.0 * s, 6.8 * s, p.head_temp_c, 0.18)
+L0097 |         elif p.posture == "lying_h":
+L0098 |             # Horizontal body (in bed or collapsed on floor)
+L0099 |             _draw_ellipse(img, yy, xx, p.cx + 6 * s, p.cy, 21.0 * s, 8.5 * s, torso_t, 0.30)
+L0100 |             _draw_ellipse(img, yy, xx, p.cx - 16 * s, p.cy - 1 * s, 6.2 * s, 5.8 * s, p.head_temp_c, 0.18)
+L0101 |         elif p.posture == "falling":
+L0102 |             # Diagonal mid-fall transition
+L0103 |             _draw_ellipse(img, yy, xx, p.cx + 3 * s, p.cy + 3 * s, 14.0 * s, 12.0 * s, torso_t, 0.28)
+L0104 |             _draw_ellipse(img, yy, xx, p.cx - 8 * s, p.cy - 7 * s, 6.0 * s, 6.2 * s, p.head_temp_c, 0.18)
+L0105 | 
+L0106 |     # 4. Realistic MI1602 thermal noise (NETD ~0.18C + subtle column FPN)
+L0107 |     col_fpn = rng.normal(0.0, 0.12, size=(1, WIDTH)).astype(np.float32)
+L0108 |     pix_noise = rng.normal(0.0, 0.22, size=(HEIGHT, WIDTH)).astype(np.float32)
+L0109 |     img = img + col_fpn + pix_noise
+L0110 |     return img
+
+[S07 | src/thermal_kit/analytics/simulator.py | L113-L134] encode_spi_frame
+L0113 | def encode_spi_frame(
+L0114 |     temp_c: np.ndarray,
+L0115 |     *,
+L0116 |     frame_counter: int,
+L0117 |     timestamp_ms: int,
+L0118 |     vdd_v: float = 3.302,
+L0119 |     die_temp_c: float = 32.5,
+L0120 | ) -> bytes:
+L0121 |     """Encode a (120, 160) Celsius array into an exact 38,720-byte MI1602 SPI binary frame."""
+L0122 |     pixels_dk = np.clip(np.round((temp_c + KELVIN_OFFSET) * 10.0), 0, 65535).astype(np.uint16)
+L0123 |     crc = compute_pixel_crc16(pixels_dk)
+L0124 | 
+L0125 |     hdr = np.zeros(HEADER_WORDS, dtype=np.uint16)
+L0126 |     hdr[0] = frame_counter & 0xFFFF
+L0127 |     hdr[1] = int(round(vdd_v * 10000.0))
+L0128 |     hdr[2] = int(round((die_temp_c + KELVIN_OFFSET) * 100.0))
+L0129 |     hdr[3] = timestamp_ms & 0xFFFF
+L0130 |     hdr[4] = (timestamp_ms >> 16) & 0xFFFF
+L0131 |     hdr[5] = int(pixels_dk.max())
+L0132 |     hdr[6] = int(pixels_dk.min())
+L0133 |     hdr[7] = crc
+L0134 |     return hdr.astype(">u2").tobytes() + pixels_dk.astype(">u2").tobytes()
+
+[S07 | src/thermal_kit/analytics/simulator.py | L170-L170] SCENARIO_META 合成场景键
+L0170 |     "sim_ltc_fall_emergency": {
+
+[S07 | src/thermal_kit/analytics/simulator.py | L174-L177] SCENARIO_META 时长与帧率
+L0174 |         "fps": 5,
+L0175 |         "duration_s": 22,
+L0176 |         "bed_roi": DEFAULT_SCENARIO_BED.to_dict(),
+L0177 |     },
+
+[S07 | src/thermal_kit/analytics/simulator.py | L181-L181] generate_scenario_frames 签名
+L0181 | def generate_scenario_frames(scenario_name: str, seed: int = 2026) -> tuple[list[bytes], AnalyticsConfig]:
+
+[S07 | src/thermal_kit/analytics/simulator.py | L183-L196] generate_scenario_frames 随机数和几何
+L0183 |     if scenario_name not in SCENARIO_META:
+L0184 |         raise ValueError(f"Unknown scenario: {scenario_name}")
+L0185 | 
+L0186 |     meta = SCENARIO_META[scenario_name]
+L0187 |     fps = int(meta["fps"])
+L0188 |     duration_s = int(meta["duration_s"])
+L0189 |     n_frames = fps * duration_s
+L0190 |     dt_ms = int(round(1000.0 / fps))
+L0191 |     rng = np.random.default_rng(seed)
+L0192 | 
+L0193 |     bed = BedROI.from_dict(meta["bed_roi"]) or DEFAULT_SCENARIO_BED
+L0194 |     cfg = AnalyticsConfig(
+L0195 |         mount_mode="side_angled",
+L0196 |         bed_roi=bed,
+
+[S07 | src/thermal_kit/analytics/simulator.py | L202-L208] generate_scenario_frames 确认时长和循环
+L0202 |         fall_confirm_s=1.5,
+L0203 |     )
+L0204 | 
+L0205 |     frames: list[bytes] = []
+L0206 |     for i in range(n_frames):
+L0207 |         t = i / float(fps)
+L0208 |         persons: list[SimPerson] = []
+
+[S07 | src/thermal_kit/analytics/simulator.py | L269-L289] generate_scenario_frames 跌倒分支与编码返回
+L0269 |         elif scenario_name == "sim_ltc_fall_emergency":
+L0270 |             # Patient in bed (0..4s), gets out & walks to floor center-right (4..10s), falls (10..11.2s), immobile (11.2..22s)
+L0271 |             if t < 4.0:
+L0272 |                 persons.append(SimPerson(cx=44.0, cy=82.0, posture="lying_h", blanket_cover=True))
+L0273 |             elif t < 10.0:
+L0274 |                 frac = (t - 4.0) / 6.0
+L0275 |                 x_pos = 68.0 + frac * 48.0
+L0276 |                 persons.append(SimPerson(cx=x_pos, cy=68.0, posture="standing"))
+L0277 |             elif t < 11.2:
+L0278 |                 # Rapid downward fall transition
+L0279 |                 frac = (t - 10.0) / 1.2
+L0280 |                 persons.append(SimPerson(cx=116.0, cy=68.0 + frac * 24.0, posture="falling"))
+L0281 |             else:
+L0282 |                 # Collapsed horizontally on lower floor zone, motionless
+L0283 |                 persons.append(SimPerson(cx=116.0, cy=98.0, posture="lying_h"))
+L0284 | 
+L0285 |         temp_img = render_synthetic_temp_frame(persons, bed_roi=bed, rng=rng)
+L0286 |         raw = encode_spi_frame(temp_img, frame_counter=i + 1, timestamp_ms=(i + 1) * dt_ms)
+L0287 |         frames.append(raw)
+L0288 | 
+L0289 |     return frames, cfg

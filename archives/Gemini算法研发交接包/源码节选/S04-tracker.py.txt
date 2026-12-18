@@ -1,0 +1,199 @@
+【S04】多人跟踪
+原文件  src/thermal_kit/analytics/tracker.py
+阅读用途  核对轨迹确认、丢失、关联与历史平滑。省去其余字段、序列化、重置、IoU 与匈牙利求解器实现及新轨迹重复字段拷贝。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S04 | src/thermal_kit/analytics/tracker.py | L60-L68] Track 匹配状态
+L0060 |     aspect_ratio: float = 1.0
+L0061 |     orientation_deg: float = 0.0
+L0062 |     bed_overlap: float = 0.0
+L0063 |     confidence: float = 0.5
+L0064 |     hits: int = 1
+L0065 |     missed_frames: int = 0
+L0066 |     lost_s: float = 0.0
+L0067 |     confirmed: bool = False
+L0068 |     is_split: bool = False
+
+[S04 | src/thermal_kit/analytics/tracker.py | L71-L71] Track.posture 初值
+L0071 |     posture: str = "UNKNOWN"       # STANDING | SITTING | LYING_IN_BED | LYING_FLOOR | UNKNOWN
+
+[S04 | src/thermal_kit/analytics/tracker.py | L73-L79] Track 跌倒及历史字段
+L0073 |     fall_state: str = "NORMAL"     # NORMAL | FALL_SUSPECTED | FALL_CONFIRMED
+L0074 |     fall_confidence: float = 0.0
+L0075 |     fall_cues: dict = field(default_factory=dict)
+L0076 | 
+L0077 |     # Rolling history & trajectory
+L0078 |     history: deque[TrackSample] = field(default_factory=lambda: deque(maxlen=90))
+L0079 |     trail: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=36))
+
+[S04 | src/thermal_kit/analytics/tracker.py | L230-L236] MultiPersonTracker.active_tracks 与 confirmed_tracks
+L0230 |     @property
+L0231 |     def active_tracks(self) -> list[Track]:
+L0232 |         return sorted(self._tracks.values(), key=lambda t: t.track_id)
+L0233 | 
+L0234 |     @property
+L0235 |     def confirmed_tracks(self) -> list[Track]:
+L0236 |         return [t for t in self.active_tracks if t.confirmed]
+
+[S04 | src/thermal_kit/analytics/tracker.py | L238-L320] MultiPersonTracker.update 预测、配对、过期与新建入口
+L0238 |     def update(self, detections: list[Detection], dt_s: float) -> list[Track]:
+L0239 |         """Advance track predictions by dt_s, match detections, and return confirmed tracks."""
+L0240 |         dt = float(np.clip(dt_s, 0.02, 2.0))
+L0241 |         self._clock_s += dt
+L0242 | 
+L0243 |         # 1. Predict next state (damped constant-velocity so coasting tracks don't fly off screen)
+L0244 |         tracks_list = list(self._tracks.values())
+L0245 |         predicted: dict[int, tuple[float, float]] = {}
+L0246 |         for tr in tracks_list:
+L0247 |             damp = 0.75 if tr.missed_frames > 0 else 0.90
+L0248 |             pred_cx = float(np.clip(tr.cx + tr.vx * dt * damp, 0.0, 159.0))
+L0249 |             pred_cy = float(np.clip(tr.cy + tr.vy * dt * damp, 0.0, 119.0))
+L0250 |             predicted[tr.track_id] = (pred_cx, pred_cy)
+L0251 | 
+L0252 |         matched_tracks: set[int] = set()
+L0253 |         matched_dets: set[int] = set()
+L0254 | 
+L0255 |         # 2. Build association cost matrix and solve exact Hungarian assignment
+L0256 |         if tracks_list and detections:
+L0257 |             n_t = len(tracks_list)
+L0258 |             n_d = len(detections)
+L0259 |             gate = self.cfg.track_max_dist_px
+L0260 |             big_cost = 1e6
+L0261 |             cost = np.full((n_t, n_d), big_cost, dtype=np.float64)
+L0262 | 
+L0263 |             for i, tr in enumerate(tracks_list):
+L0264 |                 pcx, pcy = predicted[tr.track_id]
+L0265 |                 # Slightly relax gate when a track was briefly occluded or dt is large
+L0266 |                 eff_gate = gate * (1.0 + 0.35 * min(dt, 1.0) + 0.15 * min(tr.missed_frames, 3))
+L0267 |                 tr_box = (tr.x0, tr.y0, tr.x1, tr.y1)
+L0268 |                 for j, det in enumerate(detections):
+L0269 |                     dist = math.hypot(det.cx - pcx, det.cy - pcy)
+L0270 |                     iou = bbox_iou(tr_box, (det.x0, det.y0, det.x1, det.y1))
+L0271 |                     if dist > eff_gate and iou < 0.12:
+L0272 |                         continue
+L0273 |                     dist_norm = dist / max(1.0, eff_gate)
+L0274 |                     temp_diff = abs(det.max_temp_c - tr.max_temp_c) / 10.0
+L0275 |                     area_ratio = abs(math.log((det.area + 10.0) / (tr.area + 10.0)))
+L0276 |                     cost[i, j] = 0.55 * dist_norm + 0.25 * (1.0 - iou) + 0.10 * temp_diff + 0.10 * area_ratio
+L0277 | 
+L0278 |             row_ind, col_ind = linear_sum_assignment_pure(cost)
+L0279 |             for r, c in zip(row_ind, col_ind):
+L0280 |                 if cost[r, c] < 1.25:
+L0281 |                     tr = tracks_list[r]
+L0282 |                     det = detections[c]
+L0283 |                     self._update_matched(tr, det, dt)
+L0284 |                     matched_tracks.add(tr.track_id)
+L0285 |                     matched_dets.add(c)
+L0286 | 
+L0287 |         # 3. Coast unmatched tracks and expire stale ones
+L0288 |         expired: list[int] = []
+L0289 |         for tr in tracks_list:
+L0290 |             if tr.track_id in matched_tracks:
+L0291 |                 continue
+L0292 |             tr.missed_frames += 1
+L0293 |             tr.lost_s += dt
+L0294 |             # Gentle coasting
+L0295 |             pcx, pcy = predicted[tr.track_id]
+L0296 |             shift_x = pcx - tr.cx
+L0297 |             shift_y = pcy - tr.cy
+L0298 |             tr.cx, tr.cy = pcx, pcy
+L0299 |             tr.vx *= 0.65
+L0300 |             tr.vy *= 0.65
+L0301 |             tr.x0 = int(np.clip(round(tr.x0 + shift_x), 0, 159))
+L0302 |             tr.x1 = int(np.clip(round(tr.x1 + shift_x), 0, 159))
+L0303 |             tr.y0 = int(np.clip(round(tr.y0 + shift_y), 0, 119))
+L0304 |             tr.y1 = int(np.clip(round(tr.y1 + shift_y), 0, 119))
+L0305 | 
+L0306 |             max_lost = self.cfg.track_max_lost_s if tr.confirmed else min(0.5, self.cfg.track_max_lost_s)
+L0307 |             if tr.lost_s > max_lost:
+L0308 |                 expired.append(tr.track_id)
+L0309 | 
+L0310 |         for tid in expired:
+L0311 |             self._tracks.pop(tid, None)
+L0312 | 
+L0313 |         # 4. Spawn new tentative tracks for unmatched detections
+L0314 |         for j, det in enumerate(detections):
+L0315 |             if j in matched_dets:
+L0316 |                 continue
+L0317 |             tid = self._next_id
+L0318 |             self._next_id += 1
+L0319 |             tr = Track(
+L0320 |                 track_id=tid,
+
+[S04 | src/thermal_kit/analytics/tracker.py | L339-L344] MultiPersonTracker.update 新轨迹初值与历史写入入口
+L0339 |                 hits=1,
+L0340 |                 confirmed=(self.cfg.track_min_confirm_frames <= 1),
+L0341 |                 is_split=det.is_split,
+L0342 |                 trail=deque([(det.cx, det.cy)], maxlen=self.cfg.trajectory_max_points),
+L0343 |             )
+L0344 |             tr.history.append(
+
+[S04 | src/thermal_kit/analytics/tracker.py | L366-L368] MultiPersonTracker.update 登记与返回
+L0366 |             self._tracks[tid] = tr
+L0367 | 
+L0368 |         return self.confirmed_tracks
+
+[S04 | src/thermal_kit/analytics/tracker.py | L370-L432] MultiPersonTracker._update_matched
+L0370 |     def _update_matched(self, tr: Track, det: Detection, dt: float) -> None:
+L0371 |         raw_vx = (det.cx - tr.cx) / dt
+L0372 |         raw_vy = (det.cy - tr.cy) / dt
+L0373 |         # Clamp unrealistic spike velocity from blob splitting jitter
+L0374 |         raw_vx = float(np.clip(raw_vx, -120.0, 120.0))
+L0375 |         raw_vy = float(np.clip(raw_vy, -120.0, 120.0))
+L0376 | 
+L0377 |         # α-β kinematic smoothing
+L0378 |         beta = 0.45
+L0379 |         tr.vx = (1.0 - beta) * tr.vx + beta * raw_vx
+L0380 |         tr.vy = (1.0 - beta) * tr.vy + beta * raw_vy
+L0381 | 
+L0382 |         alpha_pos = 0.72
+L0383 |         tr.cx = (1.0 - alpha_pos) * tr.cx + alpha_pos * det.cx
+L0384 |         tr.cy = (1.0 - alpha_pos) * tr.cy + alpha_pos * det.cy
+L0385 |         tr.head_x = 0.3 * tr.head_x + 0.7 * det.head_x
+L0386 |         tr.head_y = 0.3 * tr.head_y + 0.7 * det.head_y
+L0387 | 
+L0388 |         tr.x0, tr.y0, tr.x1, tr.y1 = det.x0, det.y0, det.x1, det.y1
+L0389 |         tr.area = det.area
+L0390 |         tr.max_temp_c = 0.3 * tr.max_temp_c + 0.7 * det.max_temp_c
+L0391 |         tr.p95_temp_c = 0.3 * tr.p95_temp_c + 0.7 * det.p95_temp_c
+L0392 |         tr.mean_temp_c = 0.3 * tr.mean_temp_c + 0.7 * det.mean_temp_c
+L0393 |         tr.aspect_ratio = 0.35 * tr.aspect_ratio + 0.65 * det.aspect_ratio
+L0394 |         tr.orientation_deg = 0.35 * tr.orientation_deg + 0.65 * det.orientation_deg
+L0395 |         tr.bed_overlap = det.bed_overlap
+L0396 |         tr.confidence = det.confidence
+L0397 |         tr.is_split = det.is_split
+L0398 | 
+L0399 |         tr.hits += 1
+L0400 |         tr.missed_frames = 0
+L0401 |         tr.lost_s = 0.0
+L0402 |         tr.last_seen_s = self._clock_s
+L0403 |         if tr.hits >= self.cfg.track_min_confirm_frames:
+L0404 |             tr.confirmed = True
+L0405 | 
+L0406 |         spd = tr.speed_px_s
+L0407 |         if spd > tr.peak_speed_px_s:
+L0408 |             tr.peak_speed_px_s = spd
+L0409 | 
+L0410 |         tr.trail.append((tr.cx, tr.cy))
+L0411 |         tr.history.append(
+L0412 |             TrackSample(
+L0413 |                 t_s=self._clock_s,
+L0414 |                 cx=tr.cx,
+L0415 |                 cy=tr.cy,
+L0416 |                 head_x=tr.head_x,
+L0417 |                 head_y=tr.head_y,
+L0418 |                 x0=det.x0,
+L0419 |                 y0=det.y0,
+L0420 |                 x1=det.x1,
+L0421 |                 y1=det.y1,
+L0422 |                 width=det.width,
+L0423 |                 height=det.height,
+L0424 |                 area=det.area,
+L0425 |                 aspect_ratio=tr.aspect_ratio,
+L0426 |                 orientation_deg=tr.orientation_deg,
+L0427 |                 max_temp_c=det.max_temp_c,
+L0428 |                 bed_overlap=det.bed_overlap,
+L0429 |                 speed_px_s=spd,
+L0430 |                 vy_px_s=tr.vy,
+L0431 |             )
+L0432 |         )

@@ -1,0 +1,1991 @@
+热像算法研发交接资料｜当前工作区版本
+
+当前版本说明
+本次核对以工作区源码为唯一实现依据。当前版本没有 POSTURE_CHANGED，也没有索引 23 的姿态变化测试。旧版材料中涉及这两项的说法已失效。当前姿态赋值见 S06，现有合成跌倒断言见 S08。D07 记录已完成的四组固定种子合成实测，不能代表真实现场。
+
+阅读顺序
+先读 D07 的复核结果，再对照 D03、S04–S08 分析疑似后的缺检、跳帧和确认。D01–D02 说明目标和输入。D04–D06 提供研究任务、场景和验收口径。合订版包含七篇说明和八份源码节选。
+
+引用边界
+README.md L39–46、L55–58 仅作背景摘要。每个代码块注明项目相对路径、函数和原文件范围。S02 保留旧行号，引用当前 config.py 时统一加 2，详见 D07。其他节选沿用当前原文件行号。未列出的行已省略。代码说明分支，测试断言说明预期，D07 单独报告合成观察。未实测不得报准确率。
+四姿态描述当前形态。地面躺卧不等于跌倒。研发和验证归开发端，调试终端只调整保姆端服务已开放的参数。
+
+检索目录
+【D01】项目目标｜从连续热像判断人的姿态和跌倒过程
+【D02】硬件数据｜一帧如何变成温度矩阵
+【D03】架构｜按一帧的处理顺序找证据
+【D04】研发任务书｜先复核基线，再讨论改法
+【D05】场景｜先重建脚本，再列缺口
+【D06】验收｜如何判断改动有没有帮助
+【D07】进度｜当前版本与固定种子合成实测
+【S01】帧解码
+【S02】几何与默认值
+【S03】人体检测与拆分
+【S04】多人跟踪
+【S05】四姿态与跌倒
+【S06】逐帧处理与计时
+【S07】合成场景
+【S08】合成输入与测试断言
+
+
+────────────────────────────────
+
+【D01】项目目标｜从连续热像判断人的姿态和跌倒过程
+
+希望开发端能回答三个分开的问题。画面里有几个人，上一帧和这一帧能否对应到同一人？每个人当前是什么姿态？沿着同一条轨迹看，有没有发生跌倒，需要何时确认或解除？
+
+四种姿态的含义 • S05 classify_posture L57–89
+STANDING  站立。侧斜视角下，床区与地面分支均未命中且外形较直立时返回。
+SITTING  坐姿。侧斜视角下有床边坐起分支，也是床外剩余情况的默认返回值。弯腰等情况值得单独检查。
+LYING_IN_BED  床上躺卧。依赖已设置的床区和人体掩膜重叠比例。
+LYING_FLOOR  地面躺卧。只描述当前几何及区域判定。主动躺下和跌倒后静卧都可能呈现同样的形状。
+
+UNKNOWN 是轨迹初始化值。空房、人物暂时被遮挡和缺少人工标注要分别记录。它们都不属于以上四种姿态。S04 L60–79、S06 L265–266。
+
+当前流水线逐帧写入轨迹姿态。研究姿态切换时，开发端需另行对齐同一轨迹的连续记录。床位状态还会考虑主要轨迹、滞回和防抖。跌倒则有独立的时间判断，依次可能出现疑似、确认、恢复，疑似也可能被撤销。只看到一帧横卧不能证明发生跌倒。S05 L176–237、L427–451、L571–673。
+
+职责约定
+开发端负责算法研发、标注口径、回放、验证和版本比较。调试终端只调整保姆端服务已经开放的参数。源码中的默认值不能证明参数已对终端开放。现场看图可用于观察现象，验收结论由开发端依据可复核的测试产生。
+
+
+────────────────────────────────
+
+【D02】硬件数据｜一帧如何变成温度矩阵
+
+README.md L55–58 与 S01 protocol.py L12–19、L108–134 可相互核对。MI1602 的 SPI 帧长 38,720 字节。前 320 字节是 160 个帧头字，后 38,400 字节是 19,200 个像素字。两部分都按大端无符号 16 位读。输入长度不符会抛 ValueError。
+
+矩阵按 120 行 × 160 列排列。x 为列，y 为行。原值每单位 0.1 K。ThermalFrame.temp_c 转成 float32，摄氏温度 = 原值 × 0.1 − 273.15。算法入口接收温度矩阵。伪彩图的颜色不能代替原温度。S01 L60–69、S06 L249–255。
+
+校验细节 • S01 L97、L104–105、L122–134、L143–154
+CRC-16/CCITT-FALSE 使用像素字转成的小端字节序，初值 0xFFFF，预期值取帧头 word[7]。默认执行比较并记录 crc_ok。verify_crc=False 时直接置真，因此测试里的这个标志无法证明传输校验通过。建议回放时单列未校验、校验失败、长度错误和缺帧数量。
+
+时间基准 • S01 L127–134、S06 L166–181、S07 L174–191
+帧头 word[0] 是计数，word[4] 为毫秒时间戳高位，word[3] 为低位。通常优先用相邻时间戳差，异常时尝试接收时间差，不能采用时保留 0.2 秒。一般路径限到 0.03–1.5 秒，显式覆盖限到 0.03–2.0 秒。记录回放实际采用的 dt。合成示例的 5 帧/秒不能推算现场帧率。
+
+机位与空间 • S02 L13–27、L73–76，S03 L239–245、L813–815
+床区 BedROI 是像素矩形，边界包含两端。bed_overlap = 人体掩膜落入床区的像素数 / 该人体掩膜像素数。分母没有使用整张床的面积。默认侧斜机位，床区未设置。合成矩形仅供脚本使用。现场安装高度、俯角、视场、标定误差、温度漂移及遮挡分布均待核实。
+
+
+────────────────────────────────
+
+【D03】架构｜按一帧的处理顺序找证据
+
+README.md L39–46 描述检测、拆分、跟踪、床区和跌倒的设计意图。实际判定以代码为准。下面沿 ThermalAnalyticsPipeline.process_frame 的启用路径阅读。
+
+1. 温度到候选人 • S06 L249–262，S03 L445–636
+3×3 中值去噪，按第 25 百分位估环境温度。结合温度核心、背景差和床区低温核心，做形态学开闭、连通域检查。轮廓过滤还检查热斑形状及位置。保护人体周围背景，单独处理被拒热源。误判持续热源和漏掉长期静卧人都值得查。先看候选是否存在，再分析姿态。
+
+2. 分人和计算特征 • S03 L638–760、L762–842、L212–236
+候选够大且够宽才尝试拆分。热峰间距、峰间温谷或背景间隙影响能否分开。随后计算热加权中心、头部热峰、宽高比、相对竖直的倾角、床区重叠。接近圆形时主轴比小于 1.25 的分支返回 45°。这会影响附近的坐站阈值，需用边界案例验证。
+
+3. 关联到同一人 • S04 L230–320、L339–368、L370–432，S02 L95–99
+先预测位置，再用距离、框交并比、峰温差和面积变化构造代价并求匈牙利匹配。默认累计命中达到 3 帧确认。已确认轨迹失配后仍可短时预测，默认丢失超过 0.85 秒才删除。匹配时宽高比和角度经过平滑，重叠直接取本次检测值。需区分实测更新和短时预测。
+
+4. 逐轨迹判姿态 • S05 L57–89，S06 L265–266
+先看床区。重叠达到默认 0.34，侧斜模式下宽高比 < 0.78、倾角 < 34° 且重叠 < 0.68 时判坐，其他命中床区的情况判床卧。未命中时，俯视模式要求伸长度 ≥ 1.55 且面积 ≥ 420 才判地卧，否则站立。按现有分支，俯视模式无法返回坐姿。
+侧斜床外分支按宽高比或倾角，结合框底与中心位置判地卧。余下宽高比 ≤ 0.88 且倾角 ≤ 42° 时判站，其余判坐。流水线将结果写入 tr.posture。若要量化切换次数，建议开发端按 track_id 对齐相邻帧，注明缺检、过期和换轨。检测分数不能解释为四分类正确概率。
+
+5. 分开看床位和跌倒 • S06 L269–273，S05 L176–237、L392–451、L453–569、L571–695
+床位分支有自己的防抖。跌倒按轨迹保留记忆，轨迹消失后清理。设置床区且重叠 ≥ 0.35 时提前退出跌倒判断。侧斜模式使用人体中心与头部下移、形状变化和地面位置。俯视模式使用面积扩张与伸长等替代线索。历史样本按实际条件取 0.25–3.2 秒前，近期速度另用 1.2 秒和 0.9 秒窗口。
+进入疑似要求命中至少 6 次、当前无失配、前段样本至少 2 个，还要满足前态、下坠及综合门槛。倒地且低速时累计静止时间，倒地但活动时部分扣减。默认累计达到 1.6 秒且综合分 ≥ 0.62 才能确认。持续直立达到默认 2 秒或回到排除床区可解除。FALL_RECOVERED 是恢复事件，恢复后的状态为 NORMAL。跌倒分支自行计算几何和运动线索，不能用 LYING_FLOOR 的出现次数替代事件次数。
+
+
+────────────────────────────────
+
+【D04】研发任务书｜先复核基线，再讨论改法
+
+首轮交付是一份有证据的现状分析和开发端验证方案。D07 已记录四组固定种子合成实测。下列建议用于下一轮，优先分析疑似后的缺检、跳帧和确认计时。
+
+优先一  区分判错的环节
+对每段失败先检查解码、时序和有效帧，再核对人是否检出、是否拆错、是否换轨，最后核对姿态和事件。建议逐帧记录相对帧序、dt、轨迹是否实际命中、框、重叠、宽高比、倾角、原始姿态、变化原因、跌倒线索及计时。标出当前代码已有字段和需在开发端补记的字段。
+
+优先二  用反例复核三处具体分支
+A. 固定其他条件，分别让重叠略低于、等于和略高于 0.34 与 0.35。比较姿态床区分支、床位候选和跌倒排除。阈值不同本身不能证明有故障。S02 L101–116，S05 L59–68、L205–217、L432–451。
+B. 保持同一已确认轨迹，给定一组可重复的坐姿几何，分别走侧斜和俯视分支。核查哪些类别可到达，哪些需要额外观测。S05 L57–89。
+C. 对照 D07 的记录，下一轮分别改变缺检与跳帧的起点、长度及恢复检测时机。记录历史末帧、累计静止秒数、事件和换轨。验证预测帧是否影响确认，避免把推测写成已经出现的误报。S04 L287–311，S05 L392–409、L453–456、L571–624。
+
+优先三  比较最小改动
+先固定原版、配置、机位与测试切分，再设计单项对照。例如仅给姿态切换加入短时稳定条件，检查抖动是否减少、切换延迟是否增加。另做一组单独控制失配帧计时的对照。说明改动位置、预期收益、可能新增漏报、否定假设的结果及回退条件。保留两条独立输出，不能让姿态平滑掩盖短暂下坠。
+
+
+────────────────────────────────
+
+【D05】场景｜先重建脚本，再列缺口
+
+已有仿真 • S07 L21、L24–110、L170–208、L269–289
+人物由头身椭圆合成，含背景梯度、灯、盖被衰减和随机噪声。sim_ltc_fall_emergency 默认种子 2026，侧斜机位，5 帧/秒，22 秒，共 110 帧。脚本覆写 fall_confirm_s 为 1.5 秒，通用默认是 1.6 秒。以下是脚本输入，时间按 t = i / fps，i 从 0 起算。
+  0 ≤ t < 4 秒      i=0–19     床上盖被，lying_h
+  4 ≤ t < 10 秒     i=20–49    standing，横向移动
+  10 ≤ t < 11.2 秒  i=50–55    falling，中心下移
+  11.2 ≤ t < 22 秒  i=56–109   地面静卧，lying_h
+编码时间戳从 (i+1) × 200 毫秒起算。falling 是绘图过渡参数。两处 lying_h 需借助所在区域来区分。
+
+已有断言 • S08 L47–66、L68–87、L202–205、L209–210、L313–341
+连通域及指派有固定预期，空房加灯应为零人，紧邻双人应分出两人。另一用例在合成单人画面加入三处亮热源，末次检测期望仅一人。合成跌倒用例要求累计确认一次并出现 FALL_CONFIRMED。
+这两条跌倒断言不限定疑似帧、确认帧或连续命中条件。具体帧号来自 D07 的独立合成复核。
+
+建议扩展的仿真对照 • 已完成部分见 D07
+A  保持人不动，只移动床区边界，检查床卧与床边坐的变化。
+B  单人站坐交替、俯视坐姿、蹲下再起、画面下沿截断。分别统计混淆与多余切换。
+C  双人交叉、短时粘连再分开、短丢帧和长中断。核对换轨、过期和计时。
+D  相似终态下比较缓慢主动躺地、开始时已在地面、快速下移后立即站起、快速下移后静卧。逐次核对疑似、撤销、确认及恢复。
+
+真实验证 • 仅列计划，包内无真实记录
+后续由开发端在获准的本地环境分机位、房间、远近、遮挡和冷热背景复核，覆盖夜间静卧、床边起坐、相互遮挡、空房热源及日常弯腰等负例。跌倒正例只采用已有且获准、能独立核实的事件记录。缺正例时标为不可估计，不安排人员实际跌倒。真实回放、受控演示和软件仿真分别建表。
+
+
+────────────────────────────────
+
+【D06】验收｜如何判断改动有没有帮助
+
+以下为建议评估口径。没有现场实测结果，没有已批准的数值上线门槛。
+
+一  固定比较条件
+开发端锁定代码版本、配置、机位、床区、时间基准和缺帧处理规则。真实数据按人员、房间和连续片段分组隔离，禁止同一连续动作的相邻帧跨调参集和留出集。留出集只做最终比较。合成数据保留脚本版本和种子，独立报告。相同输入比较原版与单项改版。
+
+二  标注和配对
+逐人标有效时间、四姿态稳定段、转换区间、遮挡及无法判断段。另标跌倒起点、落地、恢复、主动躺下等事件。由独立复核者处理分歧。提前约定人框匹配规则和事件时间容差，锁定后再评测。同一人同一事件最多匹配一次，重复告警另计。无法判断的片段报告数量和时长，不充当负例。
+
+三  分层报告
+检测与跟踪  报漏检、空房误检、拆错、换轨和断轨次数。给出真值人帧总量和已匹配覆盖率，防止只挑容易的帧。
+四姿态  对已匹配且有标签的人帧列四类混淆矩阵，行是真值，列是预测。逐类列样本数、精确率、召回率、F1 和宏平均口径。另报全链路每类正确人帧 / 该类全部有效真值人帧，纳入漏检损失。稳定段按人分钟统计多余切换，转换段报告切换延迟。
+跌倒  区分疑似提醒和确认告警。确认召回 = 匹配到的真事件数 / 可判真事件总数。确认精确率 = 匹配成功的确认数 / 全部确认数。每小时误报 = 未匹配确认数 / 有效监测小时。分别报告从落地到首次确认的延迟、提前触发、重复告警和恢复时延。注明时间窗与分母。无正例时召回不可估计，无告警时精确率不可估计。
+
+四  判定与停止条件
+各机位、困难场景和数据来源分表列原版、改版、差值及病例数，保留失败片段的相对时间和原因。回归断言仅说明指定输入的行为。分数阈值、仿真结果和单测通过情况均不能换算成真实准确率。正例数、负例小时数、可接受漏报、误报与延迟门槛须另行确认。任一关键分层缺证据时明确写待验证。
+
+
+────────────────────────────────
+
+【D07】进度｜当前版本与固定种子合成实测
+
+版本依据
+以本次核对的工作区 Python 源码为准。当前 pipeline.py 没有 POSTURE_CHANGED，process_frame 在 L265–266 逐轨迹写入 tr.posture。当前 test_analytics.py 没有索引 23 的姿态变化测试。旧版的事件和断言均不得作为当前证据。合订版 D01–D05 已校正这些引用，本地早期分篇如有冲突，以新版 01 和本篇为准。
+
+证据来源
+S07 L170、L174–177、L181、L183–196、L202–208、L269–289 描述合成跌倒脚本。脚本默认种子 2026，5 帧/秒，合成配置的 fall_confirm_s 为 1.5 秒。S08 L202–205、L209–210 给出逐帧输入和断言。以下记录由开发端提供，来自当前代码已完成的固定种子合成复核，本次整理未重跑。帧号沿用复核记录，以原序列索引表示。
+
+当前代码的合成实测｜仅适用于本次合成条件，不能代表真实现场
+A  基线。索引 53 进入疑似 FALL_SUSPECTED，索引 67 确认 FALL_CONFIRMED。
+B  连续缺检 4 帧。仍在索引 67 确认。
+C  连续缺检 5 帧。仍在索引 67 确认，随后原轨迹过期。过期和确认是两个先后发生的结果。
+D  跳过 4 帧。索引 68 确认，该次更新的 dt=1.0s。
+
+如何解释
+缺检时仍逐帧处理，目标没有匹配到新检测。跳帧时中间帧未进入流水线，下一次更新的时间间隔可能增大。不能用相同的缺帧数量推定两种情况有相同的证据。上述记录没有给出缺口的具体起止索引或全部逐帧计时。不能据此认定某个确认帧一定有或没有新检测，也不能推算现场准确率、误报率或漏报率。
+
+下一轮研究
+沿 S06 L166–181、L249–273 中所列调用，结合 S04 L287–311、L366–368、L399–432 和 S05 L392–409、L453–495、L571–623，追踪缺检时是否沿用历史样本、疑似后何时累加 immobile_s、跳帧时如何使用 dt_s。比较确认事件、当前轨迹和累计确认次数，解释轨迹过期后的状态。按开发端可复核的记录区分事实和推断。真实评估需独立留出数据与人工标注，按 D06 单列。
+
+行号说明
+S02 的代码内容与当前文件逐行相同。保留的节选行号 L13–27、L67–68、L71–116 对应当前 config.py 的 L15–29、L69–70、L73–118。引用当前配置时在 S02 标号上加 2。其余节选按所标行号引用。
+
+
+────────────────────────────────
+
+【S01】帧解码
+原文件  src/thermal_kit/protocol.py
+阅读用途  核对温标、字节序、时钟和 CRC。省去帧对象其余字段、非必要元数据、含实例信息的注释、序列统计。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S01 | src/thermal_kit/protocol.py | L12-L19] 帧常量
+L0012 | WIDTH = 160
+L0013 | HEIGHT = 120
+L0014 | PIXEL_COUNT = WIDTH * HEIGHT
+L0015 | HEADER_WORDS = 160
+L0016 | HEADER_BYTES = HEADER_WORDS * 2  # 320 bytes
+L0017 | PIXEL_BYTES = PIXEL_COUNT * 2  # 38,400 bytes
+L0018 | SPI_FRAME_BYTES = HEADER_BYTES + PIXEL_BYTES  # 38,720 bytes
+L0019 | KELVIN_OFFSET = 273.15
+
+[S01 | src/thermal_kit/protocol.py | L60-L62] ThermalFrame 像素与校验字段
+L0060 |     pixels_dk: np.ndarray  # uint16 (120, 160), native endianness, unit 0.1 K (deci-Kelvin)
+L0061 |     crc_actual: int
+L0062 |     crc_ok: bool
+
+[S01 | src/thermal_kit/protocol.py | L66-L69] ThermalFrame.temp_c
+L0066 |     @property
+L0067 |     def temp_c(self) -> np.ndarray:
+L0068 |         """Return 2D float32 temperature array in degrees Celsius, shape (120, 160)."""
+L0069 |         return self.pixels_dk.astype(np.float32) * 0.1 - KELVIN_OFFSET
+
+[S01 | src/thermal_kit/protocol.py | L97-L97] compute_pixel_crc16 签名
+L0097 | def compute_pixel_crc16(pixels_u16: np.ndarray) -> int:
+
+[S01 | src/thermal_kit/protocol.py | L104-L105] compute_pixel_crc16 计算
+L0104 |     le_bytes = np.ascontiguousarray(pixels_u16, dtype="<u2").tobytes()
+L0105 |     return binascii.crc_hqx(le_bytes, 0xFFFF)
+
+[S01 | src/thermal_kit/protocol.py | L108-L112] parse_spi_frame 参数节选
+L0108 | def parse_spi_frame(
+L0109 |     raw: bytes | bytearray | memoryview,
+L0110 |     *,
+L0111 |     verify_crc: bool = True,
+L0112 |     received_at: float | None = None,
+
+[S01 | src/thermal_kit/protocol.py | L114-L123] parse_spi_frame 长度与解码
+L0114 | ) -> ThermalFrame:
+L0115 |     """Decode a 38,720-byte big-endian MI1602/MI48xx SPI binary frame."""
+L0116 |     raw_bytes = bytes(raw)
+L0117 |     if len(raw_bytes) != SPI_FRAME_BYTES:
+L0118 |         raise ValueError(
+L0119 |             f"Invalid MI1602 SPI frame size: expected {SPI_FRAME_BYTES} bytes, got {len(raw_bytes)}"
+L0120 |         )
+L0121 | 
+L0122 |     hdr = np.frombuffer(raw_bytes, dtype=">u2", count=HEADER_WORDS, offset=0)
+L0123 |     pixels_be = np.frombuffer(raw_bytes, dtype=">u2", count=PIXEL_COUNT, offset=HEADER_BYTES)
+
+[S01 | src/thermal_kit/protocol.py | L125-L134] parse_spi_frame 矩阵与帧头节选
+L0125 |     pixels_dk = np.array(pixels_be, dtype=np.uint16, copy=True).reshape((HEIGHT, WIDTH))
+L0126 | 
+L0127 |     header = FrameHeader(
+L0128 |         frame_counter=int(hdr[0]),
+L0129 |         vdd_v=int(hdr[1]) / 10000.0,
+L0130 |         die_temp_c=int(hdr[2]) / 100.0 - KELVIN_OFFSET,
+L0131 |         timestamp_ms=(int(hdr[4]) << 16) | int(hdr[3]),
+L0132 |         max_temp_c=int(hdr[5]) / 10.0 - KELVIN_OFFSET,
+L0133 |         min_temp_c=int(hdr[6]) / 10.0 - KELVIN_OFFSET,
+L0134 |         crc_expected=int(hdr[7]),
+
+[S01 | src/thermal_kit/protocol.py | L141-L154] parse_spi_frame 校验与返回字段节选
+L0141 |     )
+L0142 | 
+L0143 |     if verify_crc:
+L0144 |         crc_actual = compute_pixel_crc16(pixels_dk)
+L0145 |         crc_ok = crc_actual == header.crc_expected
+L0146 |     else:
+L0147 |         crc_actual = header.crc_expected
+L0148 |         crc_ok = True
+L0149 | 
+L0150 |     return ThermalFrame(
+L0151 |         raw=raw_bytes,
+L0152 |         header=header,
+L0153 |         pixels_dk=pixels_dk,
+L0154 |         crc_actual=crc_actual,
+
+
+────────────────────────────────
+
+【S02】几何与默认值
+原文件  src/thermal_kit/analytics/config.py
+阅读用途  核对床区坐标和检测、跟踪、床位、跌倒默认值。省去序列化、持久化、其他参数和类说明。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S02 | src/thermal_kit/analytics/config.py | L13-L27] BedROI.normalized 与字段
+L0013 | @dataclass
+L0014 | class BedROI:
+L0015 |     """Calibrated bed zone in 160x120 sensor pixel coordinates (inclusive bounds)."""
+L0016 | 
+L0017 |     x0: int
+L0018 |     y0: int
+L0019 |     x1: int
+L0020 |     y1: int
+L0021 | 
+L0022 |     def normalized(self) -> "BedROI":
+L0023 |         lx0 = max(0, min(WIDTH - 1, int(min(self.x0, self.x1))))
+L0024 |         lx1 = max(0, min(WIDTH - 1, int(max(self.x0, self.x1))))
+L0025 |         ly0 = max(0, min(HEIGHT - 1, int(min(self.y0, self.y1))))
+L0026 |         ly1 = max(0, min(HEIGHT - 1, int(max(self.y0, self.y1))))
+L0027 |         return BedROI(lx0, ly0, lx1, ly1)
+
+[S02 | src/thermal_kit/analytics/config.py | L67-L68] AnalyticsConfig 声明
+L0067 | @dataclass
+L0068 | class AnalyticsConfig:
+
+[S02 | src/thermal_kit/analytics/config.py | L71-L116] AnalyticsConfig 默认参数
+L0071 |     enabled: bool = True
+L0072 | 
+L0073 |     # Mounting & Scene Geometry
+L0074 |     mount_mode: str = "side_angled"  # "side_angled" | "top_down"
+L0075 |     bed_roi: BedROI | None = None
+L0076 |     floor_zone_y_ratio: float = 0.62  # In side_angled view, bottom >= 62% of height is floor region
+L0077 | 
+L0078 |     # Physics-aware Human Detector
+L0079 |     human_temp_min_c: float = 22.0
+L0080 |     human_temp_max_c: float = 41.5
+L0081 |     head_core_min_c: float = 28.6
+L0082 |     bed_blanket_core_min_c: float = 26.5
+L0083 |     delta_bg_thresh_c: float = 2.0
+L0084 |     min_blob_area: int = 28
+L0085 |     max_blob_area: int = 12500
+L0086 |     split_min_area: int = 520
+L0087 |     min_head_sep_px: int = 22
+L0088 |     head_valley_drop_c: float = 1.8
+L0089 |     bg_warmup_s: float = 3.0
+L0090 |     bg_alpha_steady: float = 0.012
+L0091 |     static_fixture_age_s: float = 10.0
+L0092 |     contour_filter_enabled: bool = True
+L0093 |     min_contour_score: float = 0.42
+L0094 | 
+L0095 |     # Multi-Object Tracker
+L0096 |     track_max_dist_px: float = 32.0
+L0097 |     track_min_confirm_frames: int = 3
+L0098 |     track_max_lost_s: float = 0.85
+L0099 |     trajectory_max_points: int = 36
+L0100 | 
+L0101 |     # Bed Occupancy State Machine
+L0102 |     bed_enter_overlap: float = 0.34
+L0103 |     bed_exit_overlap: float = 0.14
+L0104 |     bed_edge_overlap: float = 0.18
+L0105 |     bed_debounce_s: float = 1.0
+L0106 | 
+L0107 |     # Fall Detection (Multi-Cue Temporal)
+L0108 |     fall_enabled: bool = True
+L0109 |     fall_drop_vy_px_s: float = 22.0       # Downward velocity threshold in side_angled view
+L0110 |     fall_height_drop_ratio: float = 0.66  # Current bbox height <= 66% of pre-fall upright height
+L0111 |     fall_aspect_lying: float = 1.15       # w/h >= 1.15 considered horizontal/collapsed
+L0112 |     fall_angle_lying_deg: float = 52.0    # Principal axis tilt from vertical
+L0113 |     fall_immobility_px_s: float = 5.5     # Low motion speed post-fall
+L0114 |     fall_confirm_s: float = 1.6           # Must stay collapsed/immobile for confirm duration
+L0115 |     fall_recovery_s: float = 2.0          # Continuous upright duration to clear fall alarm
+L0116 |     fall_score_threshold: float = 0.62    # Combined multi-cue threshold
+
+
+────────────────────────────────
+
+【S03】人体检测与拆分
+原文件  src/thermal_kit/analytics/detector.py
+阅读用途  定位前景、热源过滤、粘连拆分、特征计算。省去导入、对象初始化、数据类、基础滤波与连通域实现。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S03 | src/thermal_kit/analytics/detector.py | L212-L236] _compute_orientation_deg
+L0212 | def _compute_orientation_deg(ys: np.ndarray, xs: np.ndarray) -> float:
+L0213 |     """Return principal-axis tilt angle in degrees from vertical (0=upright, 90=horizontal)."""
+L0214 |     if len(xs) < 6:
+L0215 |         return 0.0
+L0216 |     dx = xs.astype(np.float64) - float(xs.mean())
+L0217 |     dy = ys.astype(np.float64) - float(ys.mean())
+L0218 |     cxx = float(np.dot(dx, dx))
+L0219 |     cyy = float(np.dot(dy, dy))
+L0220 |     cxy = float(np.dot(dx, dy))
+L0221 |     # Skip nearly circular blobs (angle unreliable)
+L0222 |     trace = cxx + cyy
+L0223 |     if trace < 1e-6:
+L0224 |         return 0.0
+L0225 |     disc = math.hypot(cxx - cyy, 2.0 * cxy)
+L0226 |     lam1 = 0.5 * (trace + disc)
+L0227 |     lam2 = max(1e-6, 0.5 * (trace - disc))
+L0228 |     if lam1 / lam2 < 1.25:
+L0229 |         return 45.0
+L0230 |     # Eigenvector for largest eigenvalue lam1
+L0231 |     angle_from_x = 0.5 * math.atan2(2.0 * cxy, cxx - cyy)
+L0232 |     # Convert angle from x-axis to angle from y-axis (vertical) in [0, 90]
+L0233 |     vx = math.cos(angle_from_x)
+L0234 |     vy = math.sin(angle_from_x)
+L0235 |     tilt_rad = math.atan2(abs(vx), abs(vy))
+L0236 |     return math.degrees(tilt_rad)
+
+[S03 | src/thermal_kit/analytics/detector.py | L239-L245] _bed_mask_from_roi
+L0239 | def _bed_mask_from_roi(bed_roi: BedROI | None) -> np.ndarray | None:
+L0240 |     if bed_roi is None:
+L0241 |         return None
+L0242 |     r = bed_roi.normalized()
+L0243 |     m = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0244 |     m[r.y0 : r.y1 + 1, r.x0 : r.x1 + 1] = True
+L0245 |     return m
+
+[S03 | src/thermal_kit/analytics/detector.py | L248-L407] evaluate_human_contour
+L0248 | def evaluate_human_contour(
+L0249 |     comp_mask: np.ndarray,
+L0250 |     t_med: np.ndarray,
+L0251 |     *,
+L0252 |     mount_mode: str,
+L0253 |     floor_zone_y_ratio: float,
+L0254 |     bed_overlap: float,
+L0255 |     core_floor: float,
+L0256 |     mean_still_age: float = 0.0,
+L0257 |     mean_motion: float = 1.0,
+L0258 | ) -> tuple[bool, float, str]:
+L0259 |     """Evaluate whether a thermal blob conforms to a plausible human silhouette & anatomy.
+L0260 | 
+L0261 |     Distinguishes genuine humans (standing, sitting, head+shoulders close-up, outstretched arms,
+L0262 |     lying in bed, fallen on floor) from non-human thermal interferences such as:
+L0263 |     - Ceiling LED strips / fluorescent light bars (elongated upper-frame horizontal/tilted bars)
+L0264 |     - Recessed ceiling downlights / spotlights (shallow top-glued uniform warm spots)
+L0265 |     - Rigid boxy appliances / monitors / heaters (high rectangular extent, flat width profile,
+L0266 |       uniform internal temperature, motionless)
+L0267 |     - Thin heating pipes / structural beams
+L0268 | 
+L0269 |     Returns (accepted, contour_score_0_to_1, reject_reason).
+L0270 |     """
+L0271 |     ys, xs = np.where(comp_mask)
+L0272 |     area = len(xs)
+L0273 |     if area < 12:
+L0274 |         return False, 0.0, "too_small"
+L0275 | 
+L0276 |     x0, x1 = int(xs.min()), int(xs.max())
+L0277 |     y0, y1 = int(ys.min()), int(ys.max())
+L0278 |     bw = max(1, x1 - x0 + 1)
+L0279 |     bh = max(1, y1 - y0 + 1)
+L0280 |     ar = bw / float(bh)
+L0281 |     extent = area / float(bw * bh)
+L0282 |     orient = _compute_orientation_deg(ys, xs)
+L0283 |     cy = float(ys.mean())
+L0284 |     cy_norm = cy / float(HEIGHT)
+L0285 |     y1_norm = y1 / float(HEIGHT)
+L0286 | 
+L0287 |     # Row-width silhouette profile: top 25% (head crown), middle 33% (torso), bottom 25% (shoulders/base)
+L0288 |     sub = comp_mask[y0 : y1 + 1, x0 : x1 + 1]
+L0289 |     row_w = sub.sum(axis=1).astype(np.float32)
+L0290 |     h = len(row_w)
+L0291 |     w_top = float(row_w[: max(1, h // 4)].mean()) / bw
+L0292 |     w_mid = float(row_w[h // 3 : max(h // 3 + 1, (2 * h) // 3)].mean()) / bw
+L0293 |     w_bot = float(row_w[max(0, (3 * h) // 4) :].mean()) / bw
+L0294 | 
+L0295 |     temps = t_med[ys, xs]
+L0296 |     max_t = float(temps.max())
+L0297 |     p95_t = float(np.percentile(temps, 95))
+L0298 |     p25_t = float(np.percentile(temps, 25))
+L0299 |     t_spread = p95_t - p25_t
+L0300 | 
+L0301 |     # Universal extreme thin strip / pipe / slit rejection
+L0302 |     if min(bw, bh) < 6 and max(bw, bh) > 22:
+L0303 |         return False, 0.05, "thin_linear_strip"
+L0304 |     if ar > 4.2 or ar < 0.14:
+L0305 |         return False, 0.08, "extreme_aspect_ratio"
+L0306 | 
+L0307 |     if mount_mode == "top_down":
+L0308 |         # Overhead view: humans appear as compact ovals/head+shoulders (not long rigid bars)
+L0309 |         if ar > 3.2 or ar < 0.30:
+L0310 |             return False, 0.12, "topdown_elongated_bar"
+L0311 |         if bed_overlap < 0.15 and extent >= 0.84 and min(w_top, w_mid, w_bot) >= 0.78 and t_spread < 2.2 and mean_still_age > 5.0:
+L0312 |             return False, 0.15, "topdown_rigid_box_fixture"
+L0313 |         shape_s = 1.0 - min(0.6, abs(math.log(max(0.25, ar))) * 0.45)
+L0314 |         therm_s = float(np.clip((t_spread - 1.0) / 4.0, 0.2, 1.0))
+L0315 |         score = float(np.clip(0.55 * shape_s + 0.45 * therm_s, 0.0, 1.0))
+L0316 |         return True, score, ""
+L0317 | 
+L0318 |     # ---- side_angled camera geometry & anatomical human silhouette verification ----
+L0319 |     floor_y = floor_zone_y_ratio * HEIGHT
+L0320 |     is_bed = bed_overlap >= 0.18
+L0321 |     is_floor_lying = (y1 >= floor_y) and (cy >= 0.54 * HEIGHT)
+L0322 |     can_be_horizontal = is_bed or is_floor_lying
+L0323 |     # Head-above-shoulder/arm taper: genuine upright/seated human extending an arm sideways
+L0324 |     # has a distinct narrow head crown on top and wider shoulder/arm body below (low extent)
+L0325 |     has_head_shoulder_taper = (w_top <= max(w_mid, w_bot) * 0.72) and (extent <= 0.74)
+L0326 | 
+L0327 |     # Rule C1: Ceiling / upper-half non-human fixtures (LED strips, fluorescent tubes, downlights)
+L0328 |     if not is_bed and y1_norm < 0.56:
+L0329 |         # C1a: Horizontal / tilted bar hovering in upper half of room (ceiling light strips / AC vents)
+L0330 |         if (ar >= 1.52 or orient >= 58.0) and not (y1_norm >= 0.48 and has_head_shoulder_taper):
+L0331 |             return False, 0.06, "upper_horizontal_bar"
+L0332 |         # C1b: Top-heavy inverted profile pinned near ceiling
+L0333 |         if y0 <= 14 and w_top >= 0.62 and w_top > w_bot * 1.22:
+L0334 |             return False, 0.10, "ceiling_top_heavy_fixture"
+L0335 |         # C1c: Compact ceiling-glued downlight / spotlight (shallow top blob with flat/cooler profile
+L0336 |         # or static fixture behavior; preserves a tall/occluded person's hot 33C+ head with facial contrast!)
+L0337 |         if y0 <= 8 and y1_norm < 0.42 and bh <= 44:
+L0338 |             is_flat_or_cool_lamp = (max_t < 31.8) or (t_spread < 2.4) or (w_top >= 0.72)
+L0339 |             is_static_lamp = (mean_still_age > 3.5) and (mean_motion < 0.45)
+L0340 |             if is_flat_or_cool_lamp or is_static_lamp:
+L0341 |                 return False, 0.08, "ceiling_glued_fixture"
+L0342 |         # C1d: Small uniform-temperature spotlight/downlight floating in upper ceiling band
+L0343 |         if y1_norm < 0.40 and t_spread < 2.6 and area < 620:
+L0344 |             return False, 0.14, "ceiling_uniform_downlight"
+L0345 | 
+L0346 |     # Rule C2: Non-bed, non-floor wide horizontal bar without human head-shoulder taper
+L0347 |     if not can_be_horizontal and ar >= 2.15 and not has_head_shoulder_taper:
+L0348 |         return False, 0.14, "midair_horizontal_bar"
+L0349 | 
+L0350 |     # Rule C3: Rigid rectangular slab/box appliance (monitor, panel heater, router)
+L0351 |     is_boxy_slab = extent >= 0.78 and min(w_top, w_mid, w_bot) >= 0.72 and w_top >= 0.74
+L0352 |     if not is_bed and is_boxy_slab and t_spread < 2.6:
+L0353 |         if y1_norm < 0.64 or (mean_still_age > 5.0 and mean_motion < 0.45):
+L0354 |             return False, 0.16, "rigid_rectangular_appliance"
+L0355 | 
+L0356 |     # Rule C4: Multi-cue human contour score (0..1)
+L0357 |     # 1) Silhouette profile score
+L0358 |     if can_be_horizontal and ar >= 1.15:
+L0359 |         # Lying in bed or fallen on floor: allow horizontal aspect ratio
+L0360 |         profile_score = 0.82 if extent <= 0.82 else 0.65
+L0361 |     elif has_head_shoulder_taper:
+L0362 |         profile_score = 0.96
+L0363 |     elif 0.28 <= ar <= 1.45:
+L0364 |         # Upright standing / close-up head+shoulders / seated torso
+L0365 |         taper_bonus = 0.15 if w_top < max(w_mid, w_bot) * 0.92 else 0.0
+L0366 |         profile_score = min(1.0, 0.74 + taper_bonus - (0.22 if is_boxy_slab else 0.0))
+L0367 |     else:
+L0368 |         profile_score = 0.45
+L0369 | 
+L0370 |     if y0 <= 10 and y1_norm < 0.55 and w_top > w_bot * 1.15:
+L0371 |         profile_score *= 0.45
+L0372 | 
+L0373 |     # 2) Internal anatomical thermal structure score (skin core vs clothing/hair gradient)
+L0374 |     # Note: small/distant faces or synthetic uniform blobs have moderate spread (~1.5-2.5C)
+L0375 |     spread_score = float(np.clip((t_spread - 0.6) / 4.2, 0.22, 1.0))
+L0376 |     core_bonus = float(np.clip((max_t - (core_floor - 1.0)) / 5.0, 0.25, 1.0))
+L0377 |     thermal_score = 0.60 * spread_score + 0.40 * core_bonus
+L0378 | 
+L0379 |     # 3) Vertical room plausibility (penalize hovering near top ceiling without lower-body support)
+L0380 |     if is_bed or y1_norm >= 0.55:
+L0381 |         spatial_score = 1.0
+L0382 |     elif y1_norm >= 0.42:
+L0383 |         spatial_score = 0.72
+L0384 |     else:
+L0385 |         spatial_score = 0.35
+L0386 | 
+L0387 |     # 4) Organic extent score (penalize ultra-sparse speckles or rigid full rectangles)
+L0388 |     if 0.30 <= extent <= 0.78:
+L0389 |         extent_score = 1.0
+L0390 |     elif extent > 0.78:
+L0391 |         extent_score = max(0.35, 1.0 - (extent - 0.78) * 2.5)
+L0392 |     else:
+L0393 |         extent_score = max(0.45, extent / 0.30)
+L0394 | 
+L0395 |     contour_score = float(
+L0396 |         np.clip(
+L0397 |             0.38 * profile_score + 0.28 * thermal_score + 0.22 * spatial_score + 0.12 * extent_score,
+L0398 |             0.0,
+L0399 |             1.0,
+L0400 |         )
+L0401 |     )
+L0402 | 
+L0403 |     # Extra guard: borderline contour shape that stays completely rigid for > 8s outside bed
+L0404 |     if not is_bed and contour_score < 0.60 and mean_still_age > 8.0 and mean_motion < 0.38 and y1_norm < 0.70:
+L0405 |         return False, contour_score * 0.5, "static_borderline_fixture"
+L0406 | 
+L0407 |     return True, contour_score, ""
+
+[S03 | src/thermal_kit/analytics/detector.py | L445-L636] ThermalHumanDetector.detect
+L0445 |     def detect(self, temp_c: np.ndarray, dt_s: float = 0.2) -> list[Detection]:
+L0446 |         """Run human thermal detection on one (120, 160) float32 Celsius frame."""
+L0447 |         dt = float(np.clip(dt_s, 0.02, 2.0))
+L0448 |         self.elapsed_s += dt
+L0449 | 
+L0450 |         # 1. Denoise MI1602 single-pixel spikes
+L0451 |         t_med = median_filter_3x3(temp_c.astype(np.float32, copy=False))
+L0452 |         t_amb = float(np.percentile(t_med, 25))
+L0453 |         self.last_ambient_c = t_amb
+L0454 | 
+L0455 |         # 2. Initialize background safely: clamp warm pixels so anyone already in frame
+L0456 |         #    (e.g. a bedridden elderly patient present at boot) is NOT baked into background.
+L0457 |         if self.bg is None:
+L0458 |             self.bg = np.minimum(t_med, t_amb + 3.0).astype(np.float32)
+L0459 |             self.prev_temp = t_med.copy()
+L0460 |             self.prev_ambient = t_amb
+L0461 |         else:
+L0462 |             # Track global room temperature / sensor Tdie drift uniformly without absorbing humans
+L0463 |             if self.prev_ambient is not None:
+L0464 |                 amb_delta = t_amb - self.prev_ambient
+L0465 |                 if abs(amb_delta) < 1.5:
+L0466 |                     self.bg += 0.25 * amb_delta
+L0467 |             self.prev_ambient = t_amb
+L0468 | 
+L0469 |         bed_mask = _bed_mask_from_roi(self.cfg.bed_roi)
+L0470 | 
+L0471 |         # 3. Dual-path thermal foreground segmentation
+L0472 |         delta_bg = t_med - self.bg
+L0473 |         valid_upper = t_med <= self.cfg.human_temp_max_c
+L0474 | 
+L0475 |         # Dynamic clothed-torso floor adapts smoothly to cold winter rooms vs warm summer rooms
+L0476 |         torso_floor = max(min(self.cfg.human_temp_min_c, t_amb + 2.2), 19.5)
+L0477 |         core_floor = max(self.cfg.head_core_min_c, t_amb + 6.5)
+L0478 |         # Cap core_floor so hot summer rooms (e.g. 28C ambient) still detect 33C heads reliably
+L0479 |         core_floor = min(core_floor, 31.8)
+L0480 | 
+L0481 |         # Absolute radiometric skin-core path: guarantees exposed faces/heads (e.g. seated/distant person
+L0482 |         # whose background drifted) are NEVER lost even if bg partially warmed.
+L0483 |         abs_core_floor = min(max(self.cfg.head_core_min_c + 0.4, t_amb + 7.5), 32.5)
+L0484 |         abs_core_mask = (t_med >= abs_core_floor) & valid_upper & (self.static_hot_age < self.cfg.static_fixture_age_s)
+L0485 | 
+L0486 |         torso_mask = (t_med >= torso_floor) & valid_upper & (delta_bg >= self.cfg.delta_bg_thresh_c)
+L0487 |         core_mask = (
+L0488 |             ((t_med >= core_floor) & valid_upper & (delta_bg >= max(1.2, self.cfg.delta_bg_thresh_c * 0.55)))
+L0489 |             | abs_core_mask
+L0490 |         )
+L0491 | 
+L0492 |         # Blanket-covered bedridden mode inside Bed ROI
+L0493 |         if bed_mask is not None:
+L0494 |             bed_core_floor = min(max(self.cfg.bed_blanket_core_min_c, t_amb + 4.2), 29.8)
+L0495 |             bed_core_mask = bed_mask & (t_med >= bed_core_floor) & valid_upper & (delta_bg >= 1.6)
+L0496 |             core_mask = core_mask | bed_core_mask
+L0497 | 
+L0498 |         fg_raw = torso_mask | core_mask
+L0499 | 
+L0500 |         # Morphological open (kill 1-px noise) then close (bridge eyeglasses/collar gaps)
+L0501 |         fg_clean = binary_dilate_3x3(binary_erode_3x3(fg_raw))
+L0502 |         fg_clean = binary_erode_3x3(binary_dilate_3x3(fg_clean))
+L0503 | 
+L0504 |         # 4. Connected components & human-plausibility verification
+L0505 |         labels, n_comp = connected_components_rle(fg_clean)
+L0506 |         # Two-pass 5x5 Gaussian creates a smooth head dome (bridges eyeglasses cold spots cleanly)
+L0507 |         t_smooth = gaussian_smooth_5x5(gaussian_smooth_5x5(t_med)) if n_comp > 0 else t_med
+L0508 |         frame_diff = np.abs(t_med - self.prev_temp) if self.prev_temp is not None else np.zeros_like(t_med)
+L0509 | 
+L0510 |         confirmed_human_mask = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0511 |         rejected_fixture_mask = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0512 |         rejected_contour_count = 0
+L0513 |         detections: list[Detection] = []
+L0514 | 
+L0515 |         for cid in range(1, n_comp + 1):
+L0516 |             comp_mask = labels == cid
+L0517 |             area = int(comp_mask.sum())
+L0518 |             if area < self.cfg.min_blob_area or area > self.cfg.max_blob_area:
+L0519 |                 continue
+L0520 | 
+L0521 |             comp_temps = t_med[comp_mask]
+L0522 |             max_t = float(comp_temps.max())
+L0523 |             p95_t = float(np.percentile(comp_temps, 95))
+L0524 |             core_px = int((core_mask & comp_mask).sum())
+L0525 |             bed_ov = float((comp_mask & bed_mask).sum() / area) if bed_mask is not None else 0.0
+L0526 | 
+L0527 |             # Reject static non-human warm fixtures (e.g. ceiling lamp max~26.5C, p95~24.5C)
+L0528 |             has_head_core = (core_px >= 4 and max_t >= core_floor) or (p95_t >= core_floor - 0.4)
+L0529 |             has_bed_blanket_core = (bed_ov >= 0.25 and p95_t >= min(max(self.cfg.bed_blanket_core_min_c, t_amb + 4.0), 29.5))
+L0530 | 
+L0531 |             if not has_head_core and not has_bed_blanket_core:
+L0532 |                 continue
+L0533 | 
+L0534 |             # Reject overly rigid, low-peak non-bed fixtures that have stayed completely still
+L0535 |             # for > static_fixture_age_s without genuine human face-core temperature (>= 31.2C).
+L0536 |             mean_age = float(self.static_hot_age[comp_mask].mean())
+L0537 |             mean_raw_still = float(self.raw_still_age[comp_mask].mean())
+L0538 |             mean_motion = float(frame_diff[comp_mask].mean())
+L0539 |             if bed_ov < 0.15 and max_t < 31.0 and max(mean_age, mean_raw_still) > self.cfg.static_fixture_age_s and mean_motion < 0.45:
+L0540 |                 rejected_fixture_mask |= comp_mask
+L0541 |                 continue
+L0542 | 
+L0543 |             # Human Silhouette & Contour Verifier (filters out ceiling LED bars, downlights,
+L0544 |             # rigid boxy monitors/appliances & non-human heat interferences)
+L0545 |             contour_score = 1.0
+L0546 |             if self.cfg.contour_filter_enabled:
+L0547 |                 ok_contour, contour_score, _reason = evaluate_human_contour(
+L0548 |                     comp_mask,
+L0549 |                     t_med,
+L0550 |                     mount_mode=self.cfg.mount_mode,
+L0551 |                     floor_zone_y_ratio=self.cfg.floor_zone_y_ratio,
+L0552 |                     bed_overlap=bed_ov,
+L0553 |                     core_floor=core_floor,
+L0554 |                     mean_still_age=mean_raw_still,
+L0555 |                     mean_motion=mean_motion,
+L0556 |                 )
+L0557 |                 if not ok_contour or contour_score < self.cfg.min_contour_score:
+L0558 |                     rejected_fixture_mask |= comp_mask
+L0559 |                     rejected_contour_count += 1
+L0560 |                     continue
+L0561 | 
+L0562 |             ys, xs = np.where(comp_mask)
+L0563 |             x0, x1 = int(xs.min()), int(xs.max())
+L0564 |             y0, y1 = int(ys.min()), int(ys.max())
+L0565 |             bw = x1 - x0 + 1
+L0566 | 
+L0567 |             # 5. Head-peak guided splitting for merged multi-person blobs
+L0568 |             if area >= self.cfg.split_min_area and bw >= 34:
+L0569 |                 split_dets = self._split_if_multi_person(
+L0570 |                     comp_mask, t_med, t_smooth, bed_mask, core_floor, t_amb
+L0571 |                 )
+L0572 |             else:
+L0573 |                 split_dets = []
+L0574 | 
+L0575 |             if split_dets:
+L0576 |                 for sd in split_dets:
+L0577 |                     sd.contour_score = contour_score
+L0578 |                 detections.extend(split_dets)
+L0579 |                 confirmed_human_mask |= comp_mask
+L0580 |             else:
+L0581 |                 det = self._build_detection(
+L0582 |                     comp_mask, t_med, t_smooth, bed_mask, t_amb, is_split=False, contour_score=contour_score
+L0583 |                 )
+L0584 |                 if det is not None:
+L0585 |                     detections.append(det)
+L0586 |                     confirmed_human_mask |= comp_mask
+L0587 | 
+L0588 |         self.last_fg_pixel_count = int(confirmed_human_mask.sum())
+L0589 |         self.last_rejected_contour_count = rejected_contour_count
+L0590 |         self.last_t_med = t_med
+L0591 |         self.last_frame_diff = frame_diff
+L0592 |         self.last_confirmed_human_mask = confirmed_human_mask
+L0593 | 
+L0594 |         # 6. Selective background & static-heat age update
+L0595 |         # Dilate confirmed human mask twice (~2 px halo) so clothed torsos/shoulders around
+L0596 |         # a seated or bedridden human NEVER bleed into the background model!
+L0597 |         protected_mask = binary_dilate_3x3(binary_dilate_3x3(confirmed_human_mask))
+L0598 |         # Protect warm cores EXCEPT explicitly contour-rejected non-human fixtures so ceiling
+L0599 |         # lights/bars quickly absorb into bg instead of staying deadlocked forever!
+L0600 |         fixture_dilated = binary_dilate_3x3(rejected_fixture_mask) if rejected_fixture_mask.any() else rejected_fixture_mask
+L0601 |         warm_protect = protected_mask | (((t_med >= core_floor) & valid_upper) & (~fixture_dilated))
+L0602 | 
+L0603 |         still_mask = frame_diff < 0.55
+L0604 |         self.raw_still_age = np.where(
+L0605 |             (frame_diff < 0.48) & (t_med > t_amb + 2.5),
+L0606 |             np.minimum(self.raw_still_age + dt, 120.0),
+L0607 |             np.maximum(self.raw_still_age - dt * 2.5, 0.0),
+L0608 |         )
+L0609 |         self.static_hot_age = np.where(
+L0610 |             still_mask & (t_med > t_amb + 2.5) & (~protected_mask),
+L0611 |             np.minimum(self.static_hot_age + dt, 120.0),
+L0612 |             np.maximum(self.static_hot_age - dt * 2.0, 0.0),
+L0613 |         )
+L0614 |         # Accelerate static_hot_age on contour-rejected fixtures so abs_core_mask drops them cleanly
+L0615 |         if fixture_dilated.any():
+L0616 |             self.static_hot_age = np.where(
+L0617 |                 fixture_dilated & still_mask,
+L0618 |                 np.minimum(self.static_hot_age + dt * 4.0, 120.0),
+L0619 |                 self.static_hot_age,
+L0620 |             )
+L0621 | 
+L0622 |         # Background adapts ONLY on non-human pixels; rejected fixtures adapt faster up to +15C
+L0623 |         alpha = 0.08 if self.elapsed_s < self.cfg.bg_warmup_s else self.cfg.bg_alpha_steady
+L0624 |         adapt_mask = ~warm_protect
+L0625 |         bg_target = np.where(
+L0626 |             fixture_dilated,
+L0627 |             np.minimum(t_med, t_amb + 15.0),
+L0628 |             np.minimum(t_med, t_amb + 9.0),
+L0629 |         )
+L0630 |         eff_alpha = np.where(fixture_dilated & adapt_mask, max(alpha, 0.16), alpha)
+L0631 |         self.bg = np.where(adapt_mask, (1.0 - eff_alpha) * self.bg + eff_alpha * bg_target, self.bg)
+L0632 |         self.prev_temp = t_med
+L0633 | 
+L0634 |         # Sort deterministically left-to-right for stable ordering
+L0635 |         detections.sort(key=lambda d: (d.cx, d.cy))
+L0636 |         return detections
+
+[S03 | src/thermal_kit/analytics/detector.py | L638-L760] ThermalHumanDetector._split_if_multi_person
+L0638 |     def _split_if_multi_person(
+L0639 |         self,
+L0640 |         comp_mask: np.ndarray,
+L0641 |         t_med: np.ndarray,
+L0642 |         t_smooth: np.ndarray,
+L0643 |         bed_mask: np.ndarray | None,
+L0644 |         core_floor: float,
+L0645 |         t_amb: float,
+L0646 |     ) -> list[Detection]:
+L0647 |         """Split a merged thermal blob when >= 2 distinct human head peaks exist.
+L0648 | 
+L0649 |         Uses anatomical constraints for side-angled views so one person's hands/chest/glasses
+L0650 |         directly underneath their own face are NEVER misclassified as a second person.
+L0651 |         """
+L0652 |         ys, xs = np.where(comp_mask)
+L0653 |         y0, y1 = int(ys.min()), int(ys.max())
+L0654 |         x0, x1 = int(xs.min()), int(xs.max())
+L0655 |         bh = max(1, y1 - y0 + 1)
+L0656 | 
+L0657 |         sub_smooth = t_smooth[y0 : y1 + 1, x0 : x1 + 1]
+L0658 |         sub_mask = comp_mask[y0 : y1 + 1, x0 : x1 + 1]
+L0659 |         masked_temp = np.where(sub_mask, sub_smooth, -100.0)
+L0660 | 
+L0661 |         local_max = max_filter_2d(masked_temp, radius=6)
+L0662 |         comp_peak_t = float(masked_temp.max())
+L0663 |         peak_thresh = max(core_floor - 0.5, comp_peak_t - 3.2, t_amb + 7.0)
+L0664 | 
+L0665 |         cand_y, cand_x = np.where(
+L0666 |             sub_mask & (masked_temp >= peak_thresh) & (masked_temp >= local_max - 1e-4)
+L0667 |         )
+L0668 |         if len(cand_y) < 2:
+L0669 |             return []
+L0670 | 
+L0671 |         # Sort candidates by smoothed temperature descending
+L0672 |         vals = masked_temp[cand_y, cand_x]
+L0673 |         order = np.argsort(-vals)
+L0674 | 
+L0675 |         min_sep = float(self.cfg.min_head_sep_px)
+L0676 |         min_sep_sq = min_sep * min_sep
+L0677 |         selected: list[tuple[int, int, float]] = []
+L0678 | 
+L0679 |         for idx in order:
+L0680 |             py = int(cand_y[idx]) + y0
+L0681 |             px = int(cand_x[idx]) + x0
+L0682 |             pt = float(vals[idx])
+L0683 | 
+L0684 |             # In side_angled view, ignore low-altitude hotspots at the very bottom of a tall blob
+L0685 |             # (typically warm hands/lap/chest rather than a second head) unless far horizontally
+L0686 |             rel_y = (py - y0) / float(bh)
+L0687 | 
+L0688 |             too_close_or_same_body = False
+L0689 |             for sx, sy, st in selected:
+L0690 |                 dx = abs(px - sx)
+L0691 |                 dy = py - sy
+L0692 |                 dist_sq = dx * dx + dy * dy
+L0693 |                 if dist_sq < min_sep_sq:
+L0694 |                     too_close_or_same_body = True
+L0695 |                     break
+L0696 | 
+L0697 |                 if self.cfg.mount_mode == "side_angled":
+L0698 |                     # Same-person vertical suppression: hands/neck/chest below an already-found head
+L0699 |                     # have small horizontal separation (dx < 20) and sit below the primary head.
+L0700 |                     if dx < max(20, int(min_sep * 0.9)):
+L0701 |                         too_close_or_same_body = True
+L0702 |                         break
+L0703 |                     # Hands held out to the side at lower torso height (much lower & cooler than head)
+L0704 |                     if rel_y > 0.72 and dy > 16 and pt < st - 0.8:
+L0705 |                         too_close_or_same_body = True
+L0706 |                         break
+L0707 | 
+L0708 |                 # Require a genuine thermal valley OR background gap along the line between two heads
+L0709 |                 n_steps = max(8, int(math.hypot(dx, dy)))
+L0710 |                 line_x = np.linspace(sx, px, n_steps).round().astype(int)
+L0711 |                 line_y = np.linspace(sy, py, n_steps).round().astype(int)
+L0712 |                 line_vals = t_smooth[line_y, line_x]
+L0713 |                 has_bg_gap = bool(np.any(~comp_mask[line_y, line_x]))
+L0714 |                 valley_t = float(line_vals.min())
+L0715 |                 drop = min(pt, st) - valley_t
+L0716 |                 if not has_bg_gap and drop < self.cfg.head_valley_drop_c:
+L0717 |                     too_close_or_same_body = True
+L0718 |                     break
+L0719 | 
+L0720 |             if not too_close_or_same_body:
+L0721 |                 selected.append((px, py, pt))
+L0722 |                 if len(selected) >= 4:
+L0723 |                     break
+L0724 | 
+L0725 |         if len(selected) < 2:
+L0726 |             return []
+L0727 | 
+L0728 |         # Anisotropic Voronoi assignment: in side_angled view a torso hangs below its head
+L0729 |         y_weight = 0.35 if self.cfg.mount_mode == "side_angled" else 1.0
+L0730 |         n_peaks = len(selected)
+L0731 |         dists = np.empty((n_peaks, len(xs)), dtype=np.float32)
+L0732 |         xf = xs.astype(np.float32)
+L0733 |         yf = ys.astype(np.float32)
+L0734 |         for k, (hx, hy, _ht) in enumerate(selected):
+L0735 |             dx = xf - float(hx)
+L0736 |             dy = (yf - float(hy)) * y_weight
+L0737 |             if self.cfg.mount_mode == "side_angled":
+L0738 |                 above_pen = np.where(yf < float(hy) - 8.0, 180.0, 0.0)
+L0739 |             else:
+L0740 |                 above_pen = 0.0
+L0741 |             dists[k] = dx * dx + dy * dy + above_pen
+L0742 | 
+L0743 |         assign = np.argmin(dists, axis=0)
+L0744 |         results: list[Detection] = []
+L0745 |         for k in range(n_peaks):
+L0746 |             sel = assign == k
+L0747 |             if int(sel.sum()) < max(self.cfg.min_blob_area, 45):
+L0748 |                 continue
+L0749 |             sub_full = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0750 |             sub_full[ys[sel], xs[sel]] = True
+L0751 |             det = self._build_detection(
+L0752 |                 sub_full, t_med, t_smooth, bed_mask, t_amb,
+L0753 |                 is_split=True,
+L0754 |                 head_override=(float(selected[k][0]), float(selected[k][1])),
+L0755 |             )
+L0756 |             if det is not None:
+L0757 |                 results.append(det)
+L0758 | 
+L0759 |         # Only accept split if at least 2 valid persons survived
+L0760 |         return results if len(results) >= 2 else []
+
+[S03 | src/thermal_kit/analytics/detector.py | L762-L842] ThermalHumanDetector._build_detection
+L0762 |     def _build_detection(
+L0763 |         self,
+L0764 |         mask: np.ndarray,
+L0765 |         t_med: np.ndarray,
+L0766 |         t_smooth: np.ndarray,
+L0767 |         bed_mask: np.ndarray | None,
+L0768 |         t_amb: float,
+L0769 |         *,
+L0770 |         is_split: bool,
+L0771 |         head_override: tuple[float, float] | None = None,
+L0772 |         contour_score: float = 1.0,
+L0773 |     ) -> Detection | None:
+L0774 |         ys, xs = np.where(mask)
+L0775 |         area = len(xs)
+L0776 |         if area < self.cfg.min_blob_area:
+L0777 |             return None
+L0778 | 
+L0779 |         x0, x1 = int(xs.min()), int(xs.max())
+L0780 |         y0, y1 = int(ys.min()), int(ys.max())
+L0781 |         bw = max(1, x1 - x0 + 1)
+L0782 |         bh = max(1, y1 - y0 + 1)
+L0783 | 
+L0784 |         temps = t_med[ys, xs]
+L0785 |         max_t = float(temps.max())
+L0786 |         p95_t = float(np.percentile(temps, 95))
+L0787 |         mean_t = float(temps.mean())
+L0788 | 
+L0789 |         # Thermal-weighted centroid focuses stably on core body rather than noisy periphery
+L0790 |         weights = np.maximum(0.2, temps - t_amb)
+L0791 |         w_sum = float(weights.sum())
+L0792 |         cx = float(np.dot(xs, weights) / w_sum)
+L0793 |         cy = float(np.dot(ys, weights) / w_sum)
+L0794 | 
+L0795 |         if head_override is not None:
+L0796 |             hx, hy = head_override
+L0797 |         else:
+L0798 |             sm_vals = t_smooth[ys, xs]
+L0799 |             # Prefer hottest pixel in upper 55% of blob in side_angled view if close to max
+L0800 |             top_cut = y0 + bh * 0.58
+L0801 |             upper_idx = np.where(ys <= top_cut)[0]
+L0802 |             best_all = int(np.argmax(sm_vals))
+L0803 |             if self.cfg.mount_mode == "side_angled" and len(upper_idx) > 0:
+L0804 |                 best_up_rel = int(np.argmax(sm_vals[upper_idx]))
+L0805 |                 best_up = int(upper_idx[best_up_rel])
+L0806 |                 if sm_vals[best_up] >= sm_vals[best_all] - 1.2:
+L0807 |                     hx, hy = float(xs[best_up]), float(ys[best_up])
+L0808 |                 else:
+L0809 |                     hx, hy = float(xs[best_all]), float(ys[best_all])
+L0810 |             else:
+L0811 |                 hx, hy = float(xs[best_all]), float(ys[best_all])
+L0812 | 
+L0813 |         aspect = bw / float(bh)
+L0814 |         orient = _compute_orientation_deg(ys, xs)
+L0815 |         bed_ov = float((mask & bed_mask).sum() / area) if bed_mask is not None else 0.0
+L0816 | 
+L0817 |         # Plausibility confidence from thermal contrast + core temperature + area
+L0818 |         contrast_score = min(1.0, max(0.0, (p95_t - t_amb - 2.5) / 10.0))
+L0819 |         core_score = min(1.0, max(0.0, (max_t - 26.0) / 8.0))
+L0820 |         area_score = min(1.0, area / 180.0)
+L0821 |         conf = float(np.clip(0.45 * core_score + 0.35 * contrast_score + 0.20 * area_score, 0.1, 0.99))
+L0822 | 
+L0823 |         return Detection(
+L0824 |             x0=x0,
+L0825 |             y0=y0,
+L0826 |             x1=x1,
+L0827 |             y1=y1,
+L0828 |             cx=cx,
+L0829 |             cy=cy,
+L0830 |             head_x=hx,
+L0831 |             head_y=hy,
+L0832 |             area=area,
+L0833 |             max_temp_c=max_t,
+L0834 |             p95_temp_c=p95_t,
+L0835 |             mean_temp_c=mean_t,
+L0836 |             aspect_ratio=aspect,
+L0837 |             orientation_deg=orient,
+L0838 |             bed_overlap=bed_ov,
+L0839 |             confidence=conf,
+L0840 |             contour_score=contour_score,
+L0841 |             is_split=is_split,
+L0842 |         )
+
+
+────────────────────────────────
+
+【S04】多人跟踪
+原文件  src/thermal_kit/analytics/tracker.py
+阅读用途  核对轨迹确认、丢失、关联与历史平滑。省去其余字段、序列化、重置、IoU 与匈牙利求解器实现及新轨迹重复字段拷贝。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S04 | src/thermal_kit/analytics/tracker.py | L60-L68] Track 匹配状态
+L0060 |     aspect_ratio: float = 1.0
+L0061 |     orientation_deg: float = 0.0
+L0062 |     bed_overlap: float = 0.0
+L0063 |     confidence: float = 0.5
+L0064 |     hits: int = 1
+L0065 |     missed_frames: int = 0
+L0066 |     lost_s: float = 0.0
+L0067 |     confirmed: bool = False
+L0068 |     is_split: bool = False
+
+[S04 | src/thermal_kit/analytics/tracker.py | L71-L71] Track.posture 初值
+L0071 |     posture: str = "UNKNOWN"       # STANDING | SITTING | LYING_IN_BED | LYING_FLOOR | UNKNOWN
+
+[S04 | src/thermal_kit/analytics/tracker.py | L73-L79] Track 跌倒及历史字段
+L0073 |     fall_state: str = "NORMAL"     # NORMAL | FALL_SUSPECTED | FALL_CONFIRMED
+L0074 |     fall_confidence: float = 0.0
+L0075 |     fall_cues: dict = field(default_factory=dict)
+L0076 | 
+L0077 |     # Rolling history & trajectory
+L0078 |     history: deque[TrackSample] = field(default_factory=lambda: deque(maxlen=90))
+L0079 |     trail: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=36))
+
+[S04 | src/thermal_kit/analytics/tracker.py | L230-L236] MultiPersonTracker.active_tracks 与 confirmed_tracks
+L0230 |     @property
+L0231 |     def active_tracks(self) -> list[Track]:
+L0232 |         return sorted(self._tracks.values(), key=lambda t: t.track_id)
+L0233 | 
+L0234 |     @property
+L0235 |     def confirmed_tracks(self) -> list[Track]:
+L0236 |         return [t for t in self.active_tracks if t.confirmed]
+
+[S04 | src/thermal_kit/analytics/tracker.py | L238-L320] MultiPersonTracker.update 预测、配对、过期与新建入口
+L0238 |     def update(self, detections: list[Detection], dt_s: float) -> list[Track]:
+L0239 |         """Advance track predictions by dt_s, match detections, and return confirmed tracks."""
+L0240 |         dt = float(np.clip(dt_s, 0.02, 2.0))
+L0241 |         self._clock_s += dt
+L0242 | 
+L0243 |         # 1. Predict next state (damped constant-velocity so coasting tracks don't fly off screen)
+L0244 |         tracks_list = list(self._tracks.values())
+L0245 |         predicted: dict[int, tuple[float, float]] = {}
+L0246 |         for tr in tracks_list:
+L0247 |             damp = 0.75 if tr.missed_frames > 0 else 0.90
+L0248 |             pred_cx = float(np.clip(tr.cx + tr.vx * dt * damp, 0.0, 159.0))
+L0249 |             pred_cy = float(np.clip(tr.cy + tr.vy * dt * damp, 0.0, 119.0))
+L0250 |             predicted[tr.track_id] = (pred_cx, pred_cy)
+L0251 | 
+L0252 |         matched_tracks: set[int] = set()
+L0253 |         matched_dets: set[int] = set()
+L0254 | 
+L0255 |         # 2. Build association cost matrix and solve exact Hungarian assignment
+L0256 |         if tracks_list and detections:
+L0257 |             n_t = len(tracks_list)
+L0258 |             n_d = len(detections)
+L0259 |             gate = self.cfg.track_max_dist_px
+L0260 |             big_cost = 1e6
+L0261 |             cost = np.full((n_t, n_d), big_cost, dtype=np.float64)
+L0262 | 
+L0263 |             for i, tr in enumerate(tracks_list):
+L0264 |                 pcx, pcy = predicted[tr.track_id]
+L0265 |                 # Slightly relax gate when a track was briefly occluded or dt is large
+L0266 |                 eff_gate = gate * (1.0 + 0.35 * min(dt, 1.0) + 0.15 * min(tr.missed_frames, 3))
+L0267 |                 tr_box = (tr.x0, tr.y0, tr.x1, tr.y1)
+L0268 |                 for j, det in enumerate(detections):
+L0269 |                     dist = math.hypot(det.cx - pcx, det.cy - pcy)
+L0270 |                     iou = bbox_iou(tr_box, (det.x0, det.y0, det.x1, det.y1))
+L0271 |                     if dist > eff_gate and iou < 0.12:
+L0272 |                         continue
+L0273 |                     dist_norm = dist / max(1.0, eff_gate)
+L0274 |                     temp_diff = abs(det.max_temp_c - tr.max_temp_c) / 10.0
+L0275 |                     area_ratio = abs(math.log((det.area + 10.0) / (tr.area + 10.0)))
+L0276 |                     cost[i, j] = 0.55 * dist_norm + 0.25 * (1.0 - iou) + 0.10 * temp_diff + 0.10 * area_ratio
+L0277 | 
+L0278 |             row_ind, col_ind = linear_sum_assignment_pure(cost)
+L0279 |             for r, c in zip(row_ind, col_ind):
+L0280 |                 if cost[r, c] < 1.25:
+L0281 |                     tr = tracks_list[r]
+L0282 |                     det = detections[c]
+L0283 |                     self._update_matched(tr, det, dt)
+L0284 |                     matched_tracks.add(tr.track_id)
+L0285 |                     matched_dets.add(c)
+L0286 | 
+L0287 |         # 3. Coast unmatched tracks and expire stale ones
+L0288 |         expired: list[int] = []
+L0289 |         for tr in tracks_list:
+L0290 |             if tr.track_id in matched_tracks:
+L0291 |                 continue
+L0292 |             tr.missed_frames += 1
+L0293 |             tr.lost_s += dt
+L0294 |             # Gentle coasting
+L0295 |             pcx, pcy = predicted[tr.track_id]
+L0296 |             shift_x = pcx - tr.cx
+L0297 |             shift_y = pcy - tr.cy
+L0298 |             tr.cx, tr.cy = pcx, pcy
+L0299 |             tr.vx *= 0.65
+L0300 |             tr.vy *= 0.65
+L0301 |             tr.x0 = int(np.clip(round(tr.x0 + shift_x), 0, 159))
+L0302 |             tr.x1 = int(np.clip(round(tr.x1 + shift_x), 0, 159))
+L0303 |             tr.y0 = int(np.clip(round(tr.y0 + shift_y), 0, 119))
+L0304 |             tr.y1 = int(np.clip(round(tr.y1 + shift_y), 0, 119))
+L0305 | 
+L0306 |             max_lost = self.cfg.track_max_lost_s if tr.confirmed else min(0.5, self.cfg.track_max_lost_s)
+L0307 |             if tr.lost_s > max_lost:
+L0308 |                 expired.append(tr.track_id)
+L0309 | 
+L0310 |         for tid in expired:
+L0311 |             self._tracks.pop(tid, None)
+L0312 | 
+L0313 |         # 4. Spawn new tentative tracks for unmatched detections
+L0314 |         for j, det in enumerate(detections):
+L0315 |             if j in matched_dets:
+L0316 |                 continue
+L0317 |             tid = self._next_id
+L0318 |             self._next_id += 1
+L0319 |             tr = Track(
+L0320 |                 track_id=tid,
+
+[S04 | src/thermal_kit/analytics/tracker.py | L339-L344] MultiPersonTracker.update 新轨迹初值与历史写入入口
+L0339 |                 hits=1,
+L0340 |                 confirmed=(self.cfg.track_min_confirm_frames <= 1),
+L0341 |                 is_split=det.is_split,
+L0342 |                 trail=deque([(det.cx, det.cy)], maxlen=self.cfg.trajectory_max_points),
+L0343 |             )
+L0344 |             tr.history.append(
+
+[S04 | src/thermal_kit/analytics/tracker.py | L366-L368] MultiPersonTracker.update 登记与返回
+L0366 |             self._tracks[tid] = tr
+L0367 | 
+L0368 |         return self.confirmed_tracks
+
+[S04 | src/thermal_kit/analytics/tracker.py | L370-L432] MultiPersonTracker._update_matched
+L0370 |     def _update_matched(self, tr: Track, det: Detection, dt: float) -> None:
+L0371 |         raw_vx = (det.cx - tr.cx) / dt
+L0372 |         raw_vy = (det.cy - tr.cy) / dt
+L0373 |         # Clamp unrealistic spike velocity from blob splitting jitter
+L0374 |         raw_vx = float(np.clip(raw_vx, -120.0, 120.0))
+L0375 |         raw_vy = float(np.clip(raw_vy, -120.0, 120.0))
+L0376 | 
+L0377 |         # α-β kinematic smoothing
+L0378 |         beta = 0.45
+L0379 |         tr.vx = (1.0 - beta) * tr.vx + beta * raw_vx
+L0380 |         tr.vy = (1.0 - beta) * tr.vy + beta * raw_vy
+L0381 | 
+L0382 |         alpha_pos = 0.72
+L0383 |         tr.cx = (1.0 - alpha_pos) * tr.cx + alpha_pos * det.cx
+L0384 |         tr.cy = (1.0 - alpha_pos) * tr.cy + alpha_pos * det.cy
+L0385 |         tr.head_x = 0.3 * tr.head_x + 0.7 * det.head_x
+L0386 |         tr.head_y = 0.3 * tr.head_y + 0.7 * det.head_y
+L0387 | 
+L0388 |         tr.x0, tr.y0, tr.x1, tr.y1 = det.x0, det.y0, det.x1, det.y1
+L0389 |         tr.area = det.area
+L0390 |         tr.max_temp_c = 0.3 * tr.max_temp_c + 0.7 * det.max_temp_c
+L0391 |         tr.p95_temp_c = 0.3 * tr.p95_temp_c + 0.7 * det.p95_temp_c
+L0392 |         tr.mean_temp_c = 0.3 * tr.mean_temp_c + 0.7 * det.mean_temp_c
+L0393 |         tr.aspect_ratio = 0.35 * tr.aspect_ratio + 0.65 * det.aspect_ratio
+L0394 |         tr.orientation_deg = 0.35 * tr.orientation_deg + 0.65 * det.orientation_deg
+L0395 |         tr.bed_overlap = det.bed_overlap
+L0396 |         tr.confidence = det.confidence
+L0397 |         tr.is_split = det.is_split
+L0398 | 
+L0399 |         tr.hits += 1
+L0400 |         tr.missed_frames = 0
+L0401 |         tr.lost_s = 0.0
+L0402 |         tr.last_seen_s = self._clock_s
+L0403 |         if tr.hits >= self.cfg.track_min_confirm_frames:
+L0404 |             tr.confirmed = True
+L0405 | 
+L0406 |         spd = tr.speed_px_s
+L0407 |         if spd > tr.peak_speed_px_s:
+L0408 |             tr.peak_speed_px_s = spd
+L0409 | 
+L0410 |         tr.trail.append((tr.cx, tr.cy))
+L0411 |         tr.history.append(
+L0412 |             TrackSample(
+L0413 |                 t_s=self._clock_s,
+L0414 |                 cx=tr.cx,
+L0415 |                 cy=tr.cy,
+L0416 |                 head_x=tr.head_x,
+L0417 |                 head_y=tr.head_y,
+L0418 |                 x0=det.x0,
+L0419 |                 y0=det.y0,
+L0420 |                 x1=det.x1,
+L0421 |                 y1=det.y1,
+L0422 |                 width=det.width,
+L0423 |                 height=det.height,
+L0424 |                 area=det.area,
+L0425 |                 aspect_ratio=tr.aspect_ratio,
+L0426 |                 orientation_deg=tr.orientation_deg,
+L0427 |                 max_temp_c=det.max_temp_c,
+L0428 |                 bed_overlap=det.bed_overlap,
+L0429 |                 speed_px_s=spd,
+L0430 |                 vy_px_s=tr.vy,
+L0431 |             )
+L0432 |         )
+
+
+────────────────────────────────
+
+【S05】四姿态与跌倒
+原文件  src/thermal_kit/analytics/behavior.py
+阅读用途  核查分类顺序、床位防抖以及每条轨迹的跌倒条件。省去床位后续转换、其他引擎和部分提示文案。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S05 | src/thermal_kit/analytics/behavior.py | L57-L89] classify_posture
+L0057 | def classify_posture(track: Track, cfg: AnalyticsConfig) -> str:
+L0058 |     """Classify a tracked person's posture in sensor space."""
+L0059 |     if cfg.bed_roi is not None and track.bed_overlap >= cfg.bed_enter_overlap:
+L0060 |         # In side view, sitting upright on the edge of the bed has low aspect and small tilt
+L0061 |         if (
+L0062 |             cfg.mount_mode == "side_angled"
+L0063 |             and track.aspect_ratio < 0.78
+L0064 |             and track.orientation_deg < 34.0
+L0065 |             and track.bed_overlap < 0.68
+L0066 |         ):
+L0067 |             return "SITTING"
+L0068 |         return "LYING_IN_BED"
+L0069 | 
+L0070 |     if cfg.mount_mode == "top_down":
+L0071 |         elong = max(track.aspect_ratio, 1.0 / max(0.05, track.aspect_ratio))
+L0072 |         if elong >= 1.55 and track.area >= 420:
+L0073 |             return "LYING_FLOOR"
+L0074 |         return "STANDING"
+L0075 | 
+L0076 |     # Side / angled view
+L0077 |     bottom_ratio = track.y1 / float(HEIGHT)
+L0078 |     cy_ratio = track.cy / float(HEIGHT)
+L0079 |     if (
+L0080 |         (track.aspect_ratio >= cfg.fall_aspect_lying or track.orientation_deg >= cfg.fall_angle_lying_deg)
+L0081 |         and bottom_ratio >= cfg.floor_zone_y_ratio - 0.04
+L0082 |         and cy_ratio >= cfg.floor_zone_y_ratio - 0.18
+L0083 |     ):
+L0084 |         return "LYING_FLOOR"
+L0085 | 
+L0086 |     if track.aspect_ratio <= 0.88 and track.orientation_deg <= 42.0:
+L0087 |         return "STANDING"
+L0088 | 
+L0089 |     return "SITTING"
+
+[S05 | src/thermal_kit/analytics/behavior.py | L176-L237] BedOccupancyEngine.update 候选与防抖门槛
+L0176 |     def update(
+L0177 |         self,
+L0178 |         tracks: list[Track],
+L0179 |         dt_s: float,
+L0180 |         emit_fn,
+L0181 |     ) -> dict[str, Any]:
+L0182 |         self.monitored_total_s += dt_s
+L0183 | 
+L0184 |         if self.cfg.bed_roi is None:
+L0185 |             self.state = "NO_BED_ROI"
+L0186 |             return self.summary()
+L0187 | 
+L0188 |         # Update per-track bed timers
+L0189 |         for tr in tracks:
+L0190 |             if tr.bed_overlap >= self.cfg.bed_enter_overlap:
+L0191 |                 tr.in_bed_total_s += dt_s
+L0192 |                 tr.ever_in_bed = True
+L0193 |             elif tr.bed_overlap < self.cfg.bed_exit_overlap:
+L0194 |                 tr.out_bed_total_s += dt_s
+L0195 | 
+L0196 |         # Determine instantaneous candidate bed state using hysteresis
+L0197 |         patient_tracks = [t for t in tracks if t.role == "PATIENT"]
+L0198 |         primary = patient_tracks[0] if patient_tracks else (tracks[0] if tracks else None)
+L0199 | 
+L0200 |         if not tracks or primary is None:
+L0201 |             raw_state = "EMPTY"
+L0202 |         else:
+L0203 |             ov = primary.bed_overlap
+L0204 |             # Hysteresis on exiting bed
+L0205 |             in_bed_thresh = self.cfg.bed_exit_overlap if self.state == "IN_BED" else self.cfg.bed_enter_overlap
+L0206 |             if ov >= in_bed_thresh:
+L0207 |                 if (
+L0208 |                     self.cfg.mount_mode == "side_angled"
+L0209 |                     and primary.posture == "SITTING"
+L0210 |                     and ov < 0.65
+L0211 |                 ):
+L0212 |                     raw_state = "BED_EDGE"
+L0213 |                 else:
+L0214 |                     raw_state = "IN_BED"
+L0215 |             elif ov >= self.cfg.bed_edge_overlap:
+L0216 |                 raw_state = "BED_EDGE"
+L0217 |             else:
+L0218 |                 # Also check if any OTHER confirmed track is in bed (in case role swapped briefly)
+L0219 |                 if any(t.bed_overlap >= self.cfg.bed_enter_overlap for t in tracks):
+L0220 |                     raw_state = "IN_BED"
+L0221 |                 else:
+L0222 |                     raw_state = "OUT_OF_BED"
+L0223 | 
+L0224 |         # Debounce transitions so 1-frame noise never causes spurious bed-exit alarms
+L0225 |         if raw_state == self.state:
+L0226 |             self._pending_state = None
+L0227 |             self._pending_s = 0.0
+L0228 |             self.state_duration_s += dt_s
+L0229 |         else:
+L0230 |             if self._pending_state == raw_state:
+L0231 |                 self._pending_s += dt_s
+L0232 |             else:
+L0233 |                 self._pending_state = raw_state
+L0234 |                 self._pending_s = dt_s
+L0235 | 
+L0236 |             # Allow quicker entry into IN_BED/EMPTY on cold start, full debounce on state flips
+L0237 |             req_s = 0.35 if (self.state == "EMPTY" and self.monitored_total_s < 2.0) else self.cfg.bed_debounce_s
+
+[S05 | src/thermal_kit/analytics/behavior.py | L363-L374] _FallTrackMem
+L0363 | @dataclass
+L0364 | class _FallTrackMem:
+L0365 |     state: str = "NORMAL"          # NORMAL | FALL_SUSPECTED | FALL_CONFIRMED
+L0366 |     suspected_s: float = 0.0
+L0367 |     immobile_s: float = 0.0
+L0368 |     recovery_s: float = 0.0
+L0369 |     peak_descent_score: float = 0.0
+L0370 |     peak_drop_vy: float = 0.0
+L0371 |     pre_aspect: float = 0.6
+L0372 |     pre_height: float = 40.0
+L0373 |     ever_upright_or_bed: bool = False
+L0374 |     confirmed_count: int = 0
+
+[S05 | src/thermal_kit/analytics/behavior.py | L377-L425] FallDetector 初始化、reset、update_config、update
+L0377 | class FallDetector:
+L0378 |     """Multi-cue temporal fall detector with Bed-ROI exclusion and post-fall immobility confirmation."""
+L0379 | 
+L0380 |     def __init__(self, config: AnalyticsConfig) -> None:
+L0381 |         self.cfg = config
+L0382 |         self._mem: dict[int, _FallTrackMem] = {}
+L0383 |         self.confirmed_falls_total: int = 0
+L0384 | 
+L0385 |     def reset(self) -> None:
+L0386 |         self._mem.clear()
+L0387 |         self.confirmed_falls_total = 0
+L0388 | 
+L0389 |     def update_config(self, config: AnalyticsConfig) -> None:
+L0390 |         self.cfg = config
+L0391 | 
+L0392 |     def update(self, tracks: list[Track], dt_s: float, emit_fn) -> dict[str, Any]:
+L0393 |         active_ids = {t.track_id for t in tracks}
+L0394 |         for stale_id in [tid for tid in self._mem if tid not in active_ids]:
+L0395 |             del self._mem[stale_id]
+L0396 | 
+L0397 |         overall_state = "NORMAL"
+L0398 |         max_conf = 0.0
+L0399 |         active_fall_tracks: list[int] = []
+L0400 | 
+L0401 |         for tr in tracks:
+L0402 |             if not self.cfg.fall_enabled:
+L0403 |                 tr.fall_state = "NORMAL"
+L0404 |                 tr.fall_confidence = 0.0
+L0405 |                 tr.fall_cues = {}
+L0406 |                 continue
+L0407 | 
+L0408 |             mem = self._mem.setdefault(tr.track_id, _FallTrackMem())
+L0409 |             self._eval_track(tr, mem, dt_s, emit_fn)
+L0410 | 
+L0411 |             if tr.fall_state == "FALL_CONFIRMED":
+L0412 |                 overall_state = "FALL_CONFIRMED"
+L0413 |                 active_fall_tracks.append(tr.track_id)
+L0414 |             elif tr.fall_state == "FALL_SUSPECTED" and overall_state != "FALL_CONFIRMED":
+L0415 |                 overall_state = "FALL_SUSPECTED"
+L0416 |                 active_fall_tracks.append(tr.track_id)
+L0417 |             if tr.fall_confidence > max_conf:
+L0418 |                 max_conf = tr.fall_confidence
+L0419 | 
+L0420 |         return {
+L0421 |             "state": overall_state,
+L0422 |             "max_confidence": round(max_conf, 2),
+L0423 |             "active_track_ids": active_fall_tracks,
+L0424 |             "confirmed_falls_total": self.confirmed_falls_total,
+L0425 |         }
+
+[S05 | src/thermal_kit/analytics/behavior.py | L427-L495] FallDetector._eval_track 床区排除与时间窗
+L0427 |     def _eval_track(self, tr: Track, mem: _FallTrackMem, dt_s: float, emit_fn) -> None:
+L0428 |         # Track whether this person was ever seen upright or on bed (guards against static floor warm objects)
+L0429 |         if tr.aspect_ratio < 0.92 or tr.orientation_deg < 40.0 or tr.bed_overlap >= 0.25:
+L0430 |             mem.ever_upright_or_bed = True
+L0431 | 
+L0432 |         # 1. Bed ROI Exclusion: lying in bed is NEVER a fall!
+L0433 |         if self.cfg.bed_roi is not None and tr.bed_overlap >= 0.35:
+L0434 |             if mem.state == "FALL_CONFIRMED":
+L0435 |                 emit_fn(
+L0436 |                     category="fall",
+L0437 |                     event_type="FALL_RECOVERED",
+L0438 |                     severity="ok",
+L0439 |                     title="跌倒预警解除（已回到床区）",
+L0440 |                     detail=f"目标 ID#{tr.track_id} 已回到床区，跌倒状态解除",
+L0441 |                     track_id=tr.track_id,
+L0442 |                 )
+L0443 |             mem.state = "NORMAL"
+L0444 |             mem.suspected_s = 0.0
+L0445 |             mem.immobile_s = 0.0
+L0446 |             mem.recovery_s = 0.0
+L0447 |             mem.peak_descent_score = 0.0
+L0448 |             tr.fall_state = "NORMAL"
+L0449 |             tr.fall_confidence = 0.0
+L0450 |             tr.fall_cues = {"excluded_in_bed": True}
+L0451 |             return
+L0452 | 
+L0453 |         # 2. Extract pre-fall kinematics from sliding history window [t-3.0s .. t-0.3s]
+L0454 |         now_t = tr.history[-1].t_s if tr.history else tr.last_seen_s
+L0455 |         pre_samples = [s for s in tr.history if 0.25 <= (now_t - s.t_s) <= 3.2]
+L0456 |         recent_samples = [s for s in tr.history if (now_t - s.t_s) <= 1.2]
+L0457 | 
+L0458 |         if pre_samples:
+L0459 |             pre_max_h = max(s.height for s in pre_samples)
+L0460 |             pre_min_aspect = min(s.aspect_ratio for s in pre_samples)
+L0461 |             pre_min_y0 = min(s.y0 for s in pre_samples)
+L0462 |             pre_min_cy = min(s.cy for s in pre_samples)
+L0463 |             pre_min_head_y = min(s.head_y for s in pre_samples)
+L0464 |             pre_min_area = min(s.area for s in pre_samples)
+L0465 |             was_upright_or_bed = (
+L0466 |                 pre_min_aspect < 0.94
+L0467 |                 or any(s.orientation_deg < 42.0 for s in pre_samples)
+L0468 |                 or any(s.bed_overlap >= 0.22 for s in pre_samples)
+L0469 |             )
+L0470 |         else:
+L0471 |             pre_max_h = tr.height
+L0472 |             pre_min_aspect = tr.aspect_ratio
+L0473 |             pre_min_y0 = tr.y0
+L0474 |             pre_min_cy = tr.cy
+L0475 |             pre_min_head_y = tr.head_y
+L0476 |             pre_min_area = tr.area
+L0477 |             was_upright_or_bed = mem.ever_upright_or_bed
+L0478 | 
+L0479 |         peak_vy = max((s.vy_px_s for s in recent_samples), default=tr.vy)
+L0480 |         avg_recent_speed = (
+L0481 |             sum(s.speed_px_s for s in recent_samples[-5:]) / max(1, len(recent_samples[-5:]))
+L0482 |             if recent_samples
+L0483 |             else tr.speed_px_s
+L0484 |         )
+L0485 |         # Also compute net displacement over last ~0.8s (more noise-immune than instantaneous speed)
+L0486 |         disp_samples = [s for s in tr.history if (now_t - s.t_s) <= 0.9]
+L0487 |         if len(disp_samples) >= 2:
+L0488 |             span_t = max(0.15, disp_samples[-1].t_s - disp_samples[0].t_s)
+L0489 |             net_speed = math.hypot(
+L0490 |                 disp_samples[-1].cx - disp_samples[0].cx,
+L0491 |                 disp_samples[-1].cy - disp_samples[0].cy,
+L0492 |             ) / span_t
+L0493 |         else:
+L0494 |             net_speed = tr.speed_px_s
+L0495 |         eff_speed = min(avg_recent_speed, net_speed * 1.25)
+
+[S05 | src/thermal_kit/analytics/behavior.py | L497-L569] FallDetector._eval_track 两种机位线索
+L0497 |         # 3. Compute the 4 transparent physical fall cues
+L0498 |         if self.cfg.mount_mode == "side_angled":
+L0499 |             # Guard: a person whose silhouette is cropped at the bottom border BOTH before and now
+L0500 |             # with small vertical drop is merely close to the camera (upper torso view), NOT falling!
+L0501 |             border_cropped_before = bool(pre_samples) and all(s.y1 >= HEIGHT - 3 for s in pre_samples[-4:])
+L0502 |             border_cropped_now = tr.y1 >= HEIGHT - 3
+L0503 | 
+L0504 |             # Cue A: True downward drop of centroid & head (not just bbox-bottom flicker)
+L0505 |             vy_cue = max(0.0, min(1.0, peak_vy / max(1.0, self.cfg.fall_drop_vy_px_s)))
+L0506 |             cy_drop_px = tr.cy - pre_min_cy
+L0507 |             head_drop_px = tr.head_y - pre_min_head_y
+L0508 |             cy_drop = cy_drop_px / max(16.0, pre_max_h * 0.45)
+L0509 |             head_drop = head_drop_px / max(18.0, pre_max_h * 0.55)
+L0510 |             # Require genuine downward travel of body/head (at least 12px centroid or 16px head drop)
+L0511 |             if cy_drop_px < 12.0 and head_drop_px < 16.0:
+L0512 |                 inst_descent = 0.0
+L0513 |             elif border_cropped_before and border_cropped_now and cy_drop_px < 22.0 and head_drop_px < 24.0:
+L0514 |                 inst_descent = 0.0
+L0515 |             else:
+L0516 |                 inst_descent = max(
+L0517 |                     0.5 * vy_cue + 0.5 * min(1.0, max(0.0, cy_drop)),
+L0518 |                     min(1.0, max(0.0, 0.5 * (cy_drop + head_drop))),
+L0519 |                 )
+L0520 | 
+L0521 |             # Cue B: Posture collapse — MUST actually be horizontal/collapsed (never upright aspect < 1.05!)
+L0522 |             aspect_cue = max(0.0, min(1.0, (tr.aspect_ratio - 0.95) / max(0.15, self.cfg.fall_aspect_lying - 0.95)))
+L0523 |             angle_cue = max(0.0, min(1.0, (tr.orientation_deg - 42.0) / max(10.0, self.cfg.fall_angle_lying_deg - 42.0)))
+L0524 |             h_ratio = tr.height / float(max(1, pre_max_h))
+L0525 |             height_collapse_cue = (
+L0526 |                 max(0.0, min(1.0, (0.90 - h_ratio) / max(0.12, 0.90 - self.cfg.fall_height_drop_ratio)))
+L0527 |                 if pre_max_h >= 24
+L0528 |                 else 0.0
+L0529 |             )
+L0530 |             if tr.aspect_ratio < 1.05 and tr.orientation_deg < 50.0:
+L0531 |                 # Visually upright silhouette -> never horizontal collapsed posture!
+L0532 |                 posture_score = 0.0
+L0533 |             else:
+L0534 |                 geom_flat = 0.60 * aspect_cue + 0.40 * angle_cue
+L0535 |                 posture_score = 0.65 * geom_flat + 0.35 * height_collapse_cue
+L0536 | 
+L0537 |             # Cue C: Floor zone presence (lower region of side-angled view)
+L0538 |             # A close-up seated/standing person whose upper torso fills >44% of frame height
+L0539 |             # while cropped at the bottom border (y1 >= HEIGHT-3) is NOT lying flat on a floor!
+L0540 |             bottom_ratio = tr.y1 / float(HEIGHT)
+L0541 |             top_ratio = tr.y0 / float(HEIGHT)
+L0542 |             cy_ratio = tr.cy / float(HEIGHT)
+L0543 |             height_ratio = tr.height / float(HEIGHT)
+L0544 |             floor_y = self.cfg.floor_zone_y_ratio
+L0545 |             if height_ratio > 0.44 or (border_cropped_now and top_ratio < 0.48):
+L0546 |                 floor_score = 0.0
+L0547 |             else:
+L0548 |                 bot_cue = max(0.0, min(1.0, (bottom_ratio - (floor_y - 0.06)) / 0.14))
+L0549 |                 cy_cue = max(0.0, min(1.0, (cy_ratio - (floor_y - 0.08)) / 0.16))
+L0550 |                 top_cue = max(0.0, min(1.0, (top_ratio - 0.44) / 0.18))
+L0551 |                 floor_score = 0.40 * bot_cue + 0.35 * cy_cue + 0.25 * top_cue
+L0552 |         else:
+L0553 |             # Top-down mount mode: fall = sudden silhouette expansion & elongation outside bed
+L0554 |             elong = max(tr.aspect_ratio, 1.0 / max(0.05, tr.aspect_ratio))
+L0555 |             pre_elong = max(pre_min_aspect, 1.0 / max(0.05, pre_min_aspect)) if pre_samples else 1.0
+L0556 |             area_exp = (tr.area / float(max(1, pre_min_area))) - 1.0
+L0557 |             inst_descent = max(0.0, min(1.0, area_exp / 0.55))
+L0558 |             posture_score = max(0.0, min(1.0, (elong - 1.25) / 0.50))
+L0559 |             if pre_elong > 1.55 and mem.state == "NORMAL":
+L0560 |                 posture_score *= 0.5  # Already elongated before; require transition
+L0561 |             floor_score = 1.0 if tr.bed_overlap < 0.15 else 0.0
+L0562 | 
+L0563 |         is_upright_now = (
+L0564 |             (tr.aspect_ratio < 0.90 and tr.orientation_deg < 44.0)
+L0565 |             if self.cfg.mount_mode == "side_angled"
+L0566 |             else (max(tr.aspect_ratio, 1.0 / max(0.05, tr.aspect_ratio)) < 1.32)
+L0567 |         )
+L0568 |         is_collapsed_now = posture_score >= 0.55 and floor_score >= 0.50
+L0569 |         is_immobile_now = eff_speed <= self.cfg.fall_immobility_px_s
+
+[S05 | src/thermal_kit/analytics/behavior.py | L571-L630] FallDetector._eval_track 疑似、撤销与确认
+L0571 |         # 4. State machine transitions (require stable non-occluded track to enter FALL_SUSPECTED)
+L0572 |         if mem.state == "NORMAL":
+L0573 |             impact_score = 0.38 * inst_descent + 0.37 * posture_score + 0.25 * floor_score
+L0574 |             stable_track = tr.hits >= 6 and tr.missed_frames == 0 and len(pre_samples) >= 2
+L0575 |             if stable_track and was_upright_or_bed and inst_descent >= 0.48 and is_collapsed_now and impact_score >= 0.56:
+L0576 |                 mem.state = "FALL_SUSPECTED"
+L0577 |                 mem.suspected_s = dt_s
+L0578 |                 mem.immobile_s = dt_s if is_immobile_now else 0.0
+L0579 |                 mem.recovery_s = 0.0
+L0580 |                 mem.peak_descent_score = inst_descent
+L0581 |                 mem.peak_drop_vy = peak_vy
+L0582 |                 mem.pre_aspect = pre_min_aspect
+L0583 |                 mem.pre_height = float(pre_max_h)
+L0584 |                 emit_fn(
+L0585 |                     category="fall",
+L0586 |                     event_type="FALL_SUSPECTED",
+L0587 |                     severity="warn",
+L0588 |                     title="疑似跌倒（进入倒地滞留确认）",
+L0589 |                     detail=f"目标 ID#{tr.track_id} 出现快速下坠与水平倒地姿态（下坠评分 {inst_descent:.2f}，姿态 {posture_score:.2f}）",
+L0590 |                     track_id=tr.track_id,
+L0591 |                     metrics={
+L0592 |                         "descent_score": round(inst_descent, 2),
+L0593 |                         "posture_score": round(posture_score, 2),
+L0594 |                         "floor_score": round(floor_score, 2),
+L0595 |                         "aspect_ratio": round(tr.aspect_ratio, 2),
+L0596 |                     },
+L0597 |                 )
+L0598 | 
+L0599 |         elif mem.state == "FALL_SUSPECTED":
+L0600 |             mem.suspected_s += dt_s
+L0601 |             mem.peak_descent_score = max(mem.peak_descent_score, inst_descent)
+L0602 |             mem.peak_drop_vy = max(mem.peak_drop_vy, peak_vy)
+L0603 | 
+L0604 |             if is_upright_now or floor_score < 0.25:
+L0605 |                 # False alarm (e.g., bent down to pick up slippers and stood back up)
+L0606 |                 mem.state = "NORMAL"
+L0607 |                 mem.suspected_s = 0.0
+L0608 |                 mem.immobile_s = 0.0
+L0609 |                 mem.peak_descent_score = 0.0
+L0610 |             else:
+L0611 |                 if is_collapsed_now and is_immobile_now:
+L0612 |                     mem.immobile_s += dt_s
+L0613 |                 elif is_collapsed_now:
+L0614 |                     mem.immobile_s = max(0.0, mem.immobile_s - dt_s * 0.25)
+L0615 | 
+L0616 |                 immob_score = min(1.0, mem.immobile_s / max(0.3, self.cfg.fall_confirm_s))
+L0617 |                 total_conf = (
+L0618 |                     0.28 * mem.peak_descent_score
+L0619 |                     + 0.28 * posture_score
+L0620 |                     + 0.18 * floor_score
+L0621 |                     + 0.26 * immob_score
+L0622 |                 )
+L0623 |                 if mem.immobile_s >= self.cfg.fall_confirm_s and total_conf >= self.cfg.fall_score_threshold:
+L0624 |                     mem.state = "FALL_CONFIRMED"
+L0625 |                     mem.confirmed_count += 1
+L0626 |                     self.confirmed_falls_total += 1
+L0627 |                     emit_fn(
+L0628 |                         category="fall",
+L0629 |                         event_type="FALL_CONFIRMED",
+L0630 |                         severity="critical",
+
+[S05 | src/thermal_kit/analytics/behavior.py | L636-L673] FallDetector._eval_track 确认指标、超时与恢复
+L0636 |                         track_id=tr.track_id,
+L0637 |                         metrics={
+L0638 |                             "confidence": round(total_conf, 2),
+L0639 |                             "immobile_s": round(mem.immobile_s, 1),
+L0640 |                             "descent_score": round(mem.peak_descent_score, 2),
+L0641 |                             "posture_score": round(posture_score, 2),
+L0642 |                             "floor_score": round(floor_score, 2),
+L0643 |                             "pre_aspect": round(mem.pre_aspect, 2),
+L0644 |                             "post_aspect": round(tr.aspect_ratio, 2),
+L0645 |                         },
+L0646 |                     )
+L0647 |                 elif mem.suspected_s > self.cfg.fall_confirm_s * 3.5 and mem.immobile_s < self.cfg.fall_confirm_s * 0.5:
+L0648 |                     # Person is moving actively on floor (e.g., exercising/crawling), don't stay stuck in suspected forever
+L0649 |                     mem.state = "NORMAL"
+L0650 |                     mem.suspected_s = 0.0
+L0651 |                     mem.immobile_s = 0.0
+L0652 | 
+L0653 |         elif mem.state == "FALL_CONFIRMED":
+L0654 |             if is_upright_now:
+L0655 |                 mem.recovery_s += dt_s
+L0656 |                 if mem.recovery_s >= self.cfg.fall_recovery_s:
+L0657 |                     mem.state = "NORMAL"
+L0658 |                     mem.suspected_s = 0.0
+L0659 |                     mem.immobile_s = 0.0
+L0660 |                     mem.recovery_s = 0.0
+L0661 |                     mem.peak_descent_score = 0.0
+L0662 |                     emit_fn(
+L0663 |                         category="fall",
+L0664 |                         event_type="FALL_RECOVERED",
+L0665 |                         severity="ok",
+L0666 |                         title="跌倒告警恢复（目标已自行站起）",
+L0667 |                         detail=f"目标 ID#{tr.track_id} 已连续直立恢复 {self.cfg.fall_recovery_s:.1f}s",
+L0668 |                         track_id=tr.track_id,
+L0669 |                     )
+L0670 |             else:
+L0671 |                 mem.recovery_s = 0.0
+L0672 |                 if is_immobile_now:
+L0673 |                     mem.immobile_s += dt_s
+
+[S05 | src/thermal_kit/analytics/behavior.py | L675-L695] FallDetector._eval_track 输出分数与线索
+L0675 |         # Final confidence & cue snapshot
+L0676 |         immob_score = min(1.0, mem.immobile_s / max(0.3, self.cfg.fall_confirm_s))
+L0677 |         eff_descent = mem.peak_descent_score if mem.state != "NORMAL" else inst_descent
+L0678 |         total_conf = (
+L0679 |             0.28 * eff_descent
+L0680 |             + 0.28 * posture_score
+L0681 |             + 0.18 * floor_score
+L0682 |             + 0.26 * immob_score
+L0683 |         )
+L0684 |         if mem.state == "NORMAL":
+L0685 |             total_conf = min(total_conf, 0.45)
+L0686 | 
+L0687 |         tr.fall_state = mem.state
+L0688 |         tr.fall_confidence = float(min(0.99, max(0.0, total_conf)))
+L0689 |         tr.fall_cues = {
+L0690 |             "descent": round(eff_descent, 2),
+L0691 |             "posture": round(posture_score, 2),
+L0692 |             "floor": round(floor_score, 2),
+L0693 |             "immobility": round(immob_score, 2),
+L0694 |             "immobile_s": round(mem.immobile_s, 1),
+L0695 |         }
+
+
+────────────────────────────────
+
+【S06】逐帧处理与计时
+原文件  src/thermal_kit/analytics/pipeline.py
+当前版本没有 POSTURE_CHANGED 事件。process_frame 为每条轨迹计算当前姿态，随后分别调用床位与跌倒模块。通用事件记录函数不代表存在姿态变化通知。
+阅读时对照时间步长、帧索引、检测数和轨迹数。省略初始化、禁用分支、其他模块调用、其余输出和离线入口。
+原文行号从 1 起算，包含首尾。未列出的行均省略。仅供阅读和引用，不能单独运行。
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L166-L181] ThermalAnalyticsPipeline._compute_dt
+L0166 |     def _compute_dt(self, frame: ThermalFrame, dt_override_s: float | None) -> float:
+L0167 |         if dt_override_s is not None:
+L0168 |             return float(max(0.03, min(2.0, dt_override_s)))
+L0169 |         ts = frame.header.timestamp_ms
+L0170 |         dt = 0.2
+L0171 |         if self._last_ts_ms is not None:
+L0172 |             diff_ms = ts - self._last_ts_ms
+L0173 |             if 20 <= diff_ms <= 5000:
+L0174 |                 dt = diff_ms / 1000.0
+L0175 |             elif self._last_received_at is not None:
+L0176 |                 wall_dt = frame.received_at - self._last_received_at
+L0177 |                 if 0.02 <= wall_dt <= 5.0:
+L0178 |                     dt = wall_dt
+L0179 |         self._last_ts_ms = ts
+L0180 |         self._last_received_at = frame.received_at
+L0181 |         return float(max(0.03, min(1.5, dt)))
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L183-L213] ThermalAnalyticsPipeline._emit_event 与 recent_events
+L0183 |     def _emit_event(
+L0184 |         self,
+L0185 |         *,
+L0186 |         category: str,
+L0187 |         event_type: str,
+L0188 |         severity: str,
+L0189 |         title: str,
+L0190 |         detail: str,
+L0191 |         track_id: int | None = None,
+L0192 |         metrics: dict[str, Any] | None = None,
+L0193 |         frame_index_override: int | None = None,
+L0194 |     ) -> AnalyticsEvent:
+L0195 |         ev = AnalyticsEvent(
+L0196 |             event_id=self._next_event_id,
+L0197 |             timestamp_s=self._elapsed_s,
+L0198 |             frame_index=self._frame_idx if frame_index_override is None else frame_index_override,
+L0199 |             category=category,
+L0200 |             event_type=event_type,
+L0201 |             severity=severity,
+L0202 |             title=title,
+L0203 |             detail=detail,
+L0204 |             track_id=track_id,
+L0205 |             metrics=metrics or {},
+L0206 |         )
+L0207 |         self._next_event_id += 1
+L0208 |         self._events.append(ev)
+L0209 |         return ev
+L0210 | 
+L0211 |     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
+L0212 |         items = list(self._events)[-limit:]
+L0213 |         return [e.to_dict() for e in items]
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L215-L227] ThermalAnalyticsPipeline.process_frame 参数与帧号
+L0215 |     def process_frame(
+L0216 |         self,
+L0217 |         frame: ThermalFrame,
+L0218 |         *,
+L0219 |         frame_index: int | None = None,
+L0220 |         dt_override_s: float | None = None,
+L0221 |         extract_matte: bool = True,
+L0222 |     ) -> dict[str, Any]:
+L0223 |         """Run the full analytics pipeline on one frame and return a JSON-serializable summary."""
+L0224 |         if frame_index is not None:
+L0225 |             self._frame_idx = frame_index
+L0226 |         else:
+L0227 |             self._frame_idx += 1
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L249-L262] process_frame 时间、检测与跟踪
+L0249 |         t0 = time.perf_counter()
+L0250 |         dt_s = self._compute_dt(frame, dt_override_s)
+L0251 |         self._elapsed_s += dt_s
+L0252 |         self._record_integrity(frame, dt_s)
+L0253 | 
+L0254 |         # 1. Human Detection
+L0255 |         detections = self.detector.detect(frame.temp_c, dt_s=dt_s)
+L0256 | 
+L0257 |         # 1b. Person-Only Soft Foreground Matte (reuses detector's t_med, bg & confirmed mask)
+L0258 |         matte_res = self.matte.extract(frame.temp_c, self.detector, detections) if extract_matte else None
+L0259 |         self.last_matte = matte_res
+L0260 | 
+L0261 |         # 2. Multi-Object Tracking
+L0262 |         tracks = self.tracker.update(detections, dt_s=dt_s)
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L265-L266] process_frame 逐轨迹调用 classify_posture
+L0265 |         for tr in tracks:
+L0266 |             tr.posture = classify_posture(tr, self.cfg)
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L269-L273] process_frame 床位和跌倒更新
+L0269 |         # 4. Bed Occupancy State Machine
+L0270 |         bed_summary = self.bed.update(tracks, dt_s=dt_s, emit_fn=self._emit_event)
+L0271 | 
+L0272 |         # 5. Multi-Cue Fall Detection
+L0273 |         fall_summary = self.fall.update(tracks, dt_s=dt_s, emit_fn=self._emit_event)
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L311-L321] process_frame 启用时的输出字段节选
+L0311 |         result = {
+L0312 |             "enabled": True,
+L0313 |             "elapsed_s": round(self._elapsed_s, 2),
+L0314 |             "dt_s": round(dt_s, 3),
+L0315 |             "proc_ms": round(proc_ms, 2),
+L0316 |             "ambient_c": round(self.detector.last_ambient_c, 2),
+L0317 |             "raw_detection_count": len(detections),
+L0318 |             "person_count": len(tracks),
+L0319 |             "tracks": [t.to_dict() for t in tracks],
+L0320 |             "bed": bed_summary,
+L0321 |             "fall": fall_summary,
+
+[S06 | src/thermal_kit/analytics/pipeline.py | L332-L332] process_frame 近期事件字段
+L0332 |             "recent_events": self.recent_events(12),
+
+
+────────────────────────────────
+
+【S07】合成场景
+原文件  src/thermal_kit/analytics/simulator.py
+阅读用途  只读合成几何、噪声、编码和跌倒脚本。省去带实例标识的注释、其他场景、无关参数、落盘逻辑。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S07 | src/thermal_kit/analytics/simulator.py | L21-L21] DEFAULT_SCENARIO_BED 合成床区
+L0021 | DEFAULT_SCENARIO_BED = BedROI(x0=12, y0=54, x1=76, y1=108)
+
+[S07 | src/thermal_kit/analytics/simulator.py | L24-L55] SimPerson 与 _draw_ellipse
+L0024 | @dataclass(slots=True)
+L0025 | class SimPerson:
+L0026 |     """Articulated 2D thermal body model (head + torso) in 160x120 sensor space."""
+L0027 | 
+L0028 |     cx: float
+L0029 |     cy: float
+L0030 |     posture: str = "standing"   # "standing" | "sitting" | "lying_h" | "falling"
+L0031 |     scale: float = 1.0
+L0032 |     head_temp_c: float = 34.4
+L0033 |     torso_temp_c: float = 27.2
+L0034 |     blanket_cover: bool = False  # Simulates quilt attenuation on bedridden torso
+L0035 | 
+L0036 | 
+L0037 | def _draw_ellipse(
+L0038 |     canvas: np.ndarray,
+L0039 |     yy: np.ndarray,
+L0040 |     xx: np.ndarray,
+L0041 |     cx: float,
+L0042 |     cy: float,
+L0043 |     rx: float,
+L0044 |     ry: float,
+L0045 |     temp_c: float,
+L0046 |     edge_soft: float = 0.25,
+L0047 | ) -> None:
+L0048 |     d2 = ((xx - cx) / max(1.0, rx)) ** 2 + ((yy - cy) / max(1.0, ry)) ** 2
+L0049 |     inside = d2 <= 1.0
+L0050 |     if not np.any(inside):
+L0051 |         return
+L0052 |     # Soft thermal falloff near silhouette edge (realistic LWIR blur & clothing margin)
+L0053 |     profile = np.clip(1.0 - edge_soft * d2[inside], 0.55, 1.0)
+L0054 |     target = canvas[inside] + (temp_c - canvas[inside]) * profile
+L0055 |     canvas[inside] = np.maximum(canvas[inside], target)
+
+[S07 | src/thermal_kit/analytics/simulator.py | L58-L78] render_synthetic_temp_frame 背景
+L0058 | def render_synthetic_temp_frame(
+L0059 |     persons: list[SimPerson],
+L0060 |     *,
+L0061 |     ambient_c: float = 19.0,
+L0062 |     bed_roi: BedROI = DEFAULT_SCENARIO_BED,
+L0063 |     include_ceiling_lamp: bool = True,
+L0064 |     rng: np.random.Generator | None = None,
+L0065 | ) -> np.ndarray:
+L0066 |     """Synthesize a realistic 160x120 float32 Celsius MI1602 frame."""
+L0067 |     if rng is None:
+L0068 |         rng = np.random.default_rng(42)
+L0069 | 
+L0070 |     yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
+L0071 | 
+L0072 |     # 1. Room background with subtle vertical wall/floor thermal gradient
+L0073 |     img = np.full((HEIGHT, WIDTH), ambient_c, dtype=np.float32)
+L0074 |     img += (yy / HEIGHT - 0.5) * 1.4 + (xx / WIDTH - 0.5) * 0.6
+L0075 | 
+L0076 |     # Subtle bed frame / mattress slightly cooler/warmer outline
+L0077 |     b = bed_roi.normalized()
+L0078 |     img[b.y0 : b.y1 + 1, b.x0 : b.x1 + 1] += 0.6
+
+[S07 | src/thermal_kit/analytics/simulator.py | L81-L110] render_synthetic_temp_frame 灯、人物与噪声
+L0081 |     if include_ceiling_lamp:
+L0082 |         lamp_mask = (yy >= 6) & (yy <= 22) & (xx >= 118) & (xx <= 144)
+L0083 |         lamp_d = ((xx - 131.0) / 13.0) ** 2 + ((yy - 14.0) / 8.0) ** 2
+L0084 |         img[lamp_mask] = np.maximum(img[lamp_mask], ambient_c + 6.5 * np.exp(-0.7 * lamp_d[lamp_mask]))
+L0085 | 
+L0086 |     # 3. Render articulated thermal humans
+L0087 |     for p in persons:
+L0088 |         s = p.scale
+L0089 |         torso_t = p.torso_temp_c - (2.2 if p.blanket_cover else 0.0)
+L0090 |         if p.posture == "standing":
+L0091 |             # Upright torso + arms + warm head at top
+L0092 |             _draw_ellipse(img, yy, xx, p.cx, p.cy + 6 * s, 9.5 * s, 19.0 * s, torso_t, 0.28)
+L0093 |             _draw_ellipse(img, yy, xx, p.cx, p.cy - 15 * s, 6.2 * s, 7.2 * s, p.head_temp_c, 0.18)
+L0094 |         elif p.posture == "sitting":
+L0095 |             _draw_ellipse(img, yy, xx, p.cx, p.cy + 4 * s, 10.5 * s, 13.0 * s, torso_t, 0.28)
+L0096 |             _draw_ellipse(img, yy, xx, p.cx, p.cy - 11 * s, 6.0 * s, 6.8 * s, p.head_temp_c, 0.18)
+L0097 |         elif p.posture == "lying_h":
+L0098 |             # Horizontal body (in bed or collapsed on floor)
+L0099 |             _draw_ellipse(img, yy, xx, p.cx + 6 * s, p.cy, 21.0 * s, 8.5 * s, torso_t, 0.30)
+L0100 |             _draw_ellipse(img, yy, xx, p.cx - 16 * s, p.cy - 1 * s, 6.2 * s, 5.8 * s, p.head_temp_c, 0.18)
+L0101 |         elif p.posture == "falling":
+L0102 |             # Diagonal mid-fall transition
+L0103 |             _draw_ellipse(img, yy, xx, p.cx + 3 * s, p.cy + 3 * s, 14.0 * s, 12.0 * s, torso_t, 0.28)
+L0104 |             _draw_ellipse(img, yy, xx, p.cx - 8 * s, p.cy - 7 * s, 6.0 * s, 6.2 * s, p.head_temp_c, 0.18)
+L0105 | 
+L0106 |     # 4. Realistic MI1602 thermal noise (NETD ~0.18C + subtle column FPN)
+L0107 |     col_fpn = rng.normal(0.0, 0.12, size=(1, WIDTH)).astype(np.float32)
+L0108 |     pix_noise = rng.normal(0.0, 0.22, size=(HEIGHT, WIDTH)).astype(np.float32)
+L0109 |     img = img + col_fpn + pix_noise
+L0110 |     return img
+
+[S07 | src/thermal_kit/analytics/simulator.py | L113-L134] encode_spi_frame
+L0113 | def encode_spi_frame(
+L0114 |     temp_c: np.ndarray,
+L0115 |     *,
+L0116 |     frame_counter: int,
+L0117 |     timestamp_ms: int,
+L0118 |     vdd_v: float = 3.302,
+L0119 |     die_temp_c: float = 32.5,
+L0120 | ) -> bytes:
+L0121 |     """Encode a (120, 160) Celsius array into an exact 38,720-byte MI1602 SPI binary frame."""
+L0122 |     pixels_dk = np.clip(np.round((temp_c + KELVIN_OFFSET) * 10.0), 0, 65535).astype(np.uint16)
+L0123 |     crc = compute_pixel_crc16(pixels_dk)
+L0124 | 
+L0125 |     hdr = np.zeros(HEADER_WORDS, dtype=np.uint16)
+L0126 |     hdr[0] = frame_counter & 0xFFFF
+L0127 |     hdr[1] = int(round(vdd_v * 10000.0))
+L0128 |     hdr[2] = int(round((die_temp_c + KELVIN_OFFSET) * 100.0))
+L0129 |     hdr[3] = timestamp_ms & 0xFFFF
+L0130 |     hdr[4] = (timestamp_ms >> 16) & 0xFFFF
+L0131 |     hdr[5] = int(pixels_dk.max())
+L0132 |     hdr[6] = int(pixels_dk.min())
+L0133 |     hdr[7] = crc
+L0134 |     return hdr.astype(">u2").tobytes() + pixels_dk.astype(">u2").tobytes()
+
+[S07 | src/thermal_kit/analytics/simulator.py | L170-L170] SCENARIO_META 合成场景键
+L0170 |     "sim_ltc_fall_emergency": {
+
+[S07 | src/thermal_kit/analytics/simulator.py | L174-L177] SCENARIO_META 时长与帧率
+L0174 |         "fps": 5,
+L0175 |         "duration_s": 22,
+L0176 |         "bed_roi": DEFAULT_SCENARIO_BED.to_dict(),
+L0177 |     },
+
+[S07 | src/thermal_kit/analytics/simulator.py | L181-L181] generate_scenario_frames 签名
+L0181 | def generate_scenario_frames(scenario_name: str, seed: int = 2026) -> tuple[list[bytes], AnalyticsConfig]:
+
+[S07 | src/thermal_kit/analytics/simulator.py | L183-L196] generate_scenario_frames 随机数和几何
+L0183 |     if scenario_name not in SCENARIO_META:
+L0184 |         raise ValueError(f"Unknown scenario: {scenario_name}")
+L0185 | 
+L0186 |     meta = SCENARIO_META[scenario_name]
+L0187 |     fps = int(meta["fps"])
+L0188 |     duration_s = int(meta["duration_s"])
+L0189 |     n_frames = fps * duration_s
+L0190 |     dt_ms = int(round(1000.0 / fps))
+L0191 |     rng = np.random.default_rng(seed)
+L0192 | 
+L0193 |     bed = BedROI.from_dict(meta["bed_roi"]) or DEFAULT_SCENARIO_BED
+L0194 |     cfg = AnalyticsConfig(
+L0195 |         mount_mode="side_angled",
+L0196 |         bed_roi=bed,
+
+[S07 | src/thermal_kit/analytics/simulator.py | L202-L208] generate_scenario_frames 确认时长和循环
+L0202 |         fall_confirm_s=1.5,
+L0203 |     )
+L0204 | 
+L0205 |     frames: list[bytes] = []
+L0206 |     for i in range(n_frames):
+L0207 |         t = i / float(fps)
+L0208 |         persons: list[SimPerson] = []
+
+[S07 | src/thermal_kit/analytics/simulator.py | L269-L289] generate_scenario_frames 跌倒分支与编码返回
+L0269 |         elif scenario_name == "sim_ltc_fall_emergency":
+L0270 |             # Patient in bed (0..4s), gets out & walks to floor center-right (4..10s), falls (10..11.2s), immobile (11.2..22s)
+L0271 |             if t < 4.0:
+L0272 |                 persons.append(SimPerson(cx=44.0, cy=82.0, posture="lying_h", blanket_cover=True))
+L0273 |             elif t < 10.0:
+L0274 |                 frac = (t - 4.0) / 6.0
+L0275 |                 x_pos = 68.0 + frac * 48.0
+L0276 |                 persons.append(SimPerson(cx=x_pos, cy=68.0, posture="standing"))
+L0277 |             elif t < 11.2:
+L0278 |                 # Rapid downward fall transition
+L0279 |                 frac = (t - 10.0) / 1.2
+L0280 |                 persons.append(SimPerson(cx=116.0, cy=68.0 + frac * 24.0, posture="falling"))
+L0281 |             else:
+L0282 |                 # Collapsed horizontally on lower floor zone, motionless
+L0283 |                 persons.append(SimPerson(cx=116.0, cy=98.0, posture="lying_h"))
+L0284 | 
+L0285 |         temp_img = render_synthetic_temp_frame(persons, bed_roi=bed, rng=rng)
+L0286 |         raw = encode_spi_frame(temp_img, frame_counter=i + 1, timestamp_ms=(i + 1) * dt_ms)
+L0287 |         frames.append(raw)
+L0288 | 
+L0289 |     return frames, cfg
+
+
+────────────────────────────────
+
+【S08】合成输入与测试断言
+原文件  tests_unit/test_analytics.py
+当前版本没有索引 23 的姿态变化测试，也没有针对该索引的姿态断言。这里的合成跌倒断言检查累计确认一次和确认事件存在。固定种子复核的具体帧号另见 D07，不能写成这些断言的预期值。
+阅读时区分输入构造和断言。省略导入、其他用例、混合用例的名称及无关部分。本次整理未运行测试。
+原文行号从 1 起算，包含首尾。未列出的行均省略。仅供阅读和引用，不能单独运行。
+
+[S08 | tests_unit/test_analytics.py | L47-L66] TestThermalAnalytics.test_connected_components_and_hungarian
+L0047 | class TestThermalAnalytics(unittest.TestCase):
+L0048 |     def test_connected_components_and_hungarian(self) -> None:
+L0049 |         mask = np.zeros((20, 20), dtype=bool)
+L0050 |         mask[2:6, 2:6] = True
+L0051 |         mask[12:16, 10:15] = True
+L0052 |         # Diagonal bridge connects to component 1 under 8-connectivity
+L0053 |         mask[6, 6] = True
+L0054 |         labels, n = connected_components_rle(mask)
+L0055 |         self.assertEqual(n, 2)
+L0056 |         self.assertEqual(int((labels == 1).sum()), 17)
+L0057 |         self.assertEqual(int((labels == 2).sum()), 20)
+L0058 | 
+L0059 |         cost = np.array([
+L0060 |             [10.0, 2.0, 8.0],
+L0061 |             [1.0, 9.0, 7.0],
+L0062 |             [6.0, 5.0, 0.5],
+L0063 |         ])
+L0064 |         r, c = linear_sum_assignment_pure(cost)
+L0065 |         pairs = dict(zip(r, c))
+L0066 |         self.assertEqual(pairs, {0: 1, 1: 0, 2: 2})
+
+[S08 | tests_unit/test_analytics.py | L68-L87] test_detector_rejects_ceiling_lamp_and_splits_close_pair
+L0068 |     def test_detector_rejects_ceiling_lamp_and_splits_close_pair(self) -> None:
+L0069 |         cfg = AnalyticsConfig(mount_mode="side_angled", bed_roi=DEFAULT_SCENARIO_BED)
+L0070 |         det = ThermalHumanDetector(cfg)
+L0071 | 
+L0072 |         # Empty room with warm ceiling lamp -> 0 humans
+L0073 |         empty_img = render_synthetic_temp_frame([], include_ceiling_lamp=True, rng=np.random.default_rng(1))
+L0074 |         self.assertEqual(len(det.detect(empty_img, dt_s=0.2)), 0)
+L0075 | 
+L0076 |         # Two closely standing people whose shoulders touch -> must split into 2 humans
+L0077 |         pair_img = render_synthetic_temp_frame(
+L0078 |             [
+L0079 |                 SimPerson(cx=64.0, cy=72.0, posture="standing", head_temp_c=34.5),
+L0080 |                 SimPerson(cx=90.0, cy=72.0, posture="standing", head_temp_c=34.2),
+L0081 |             ],
+L0082 |             include_ceiling_lamp=True,
+L0083 |             rng=np.random.default_rng(2),
+L0084 |         )
+L0085 |         dets = det.detect(pair_img, dt_s=0.2)
+L0086 |         self.assertEqual(len(dets), 2)
+L0087 |         self.assertLess(dets[0].cx, dets[1].cx)
+
+[S08 | tests_unit/test_analytics.py | L202-L205] TestThermalAnalytics 合成跌倒用例中 generate_scenario_frames 与 process_frame
+L0202 |         raw_frames, cfg = generate_scenario_frames("sim_ltc_fall_emergency")
+L0203 |         pipe = ThermalAnalyticsPipeline(cfg)
+L0204 |         for i, raw in enumerate(raw_frames):
+L0205 |             pipe.process_frame(parse_spi_frame(raw, verify_crc=False), frame_index=i)
+
+[S08 | tests_unit/test_analytics.py | L209-L210] TestThermalAnalytics 同一用例的确认计数与事件断言
+L0209 |         self.assertEqual(pipe.fall.confirmed_falls_total, 1)
+L0210 |         self.assertIn("FALL_CONFIRMED", [e.event_type for e in pipe._events])
+
+[S08 | tests_unit/test_analytics.py | L313-L341] test_contour_filter_rejects_ceiling_light_bars_and_downlights_keeps_humans 检测部分
+L0313 |     def test_contour_filter_rejects_ceiling_light_bars_and_downlights_keeps_humans(self) -> None:
+L0314 |         cfg = AnalyticsConfig(mount_mode="side_angled")
+L0315 |         det = ThermalHumanDetector(cfg)
+L0316 |         matte = PersonMatteExtractor(cfg)
+L0317 |         rng = np.random.default_rng(77)
+L0318 | 
+L0319 |         # Construct realistic room scene containing:
+L0320 |         # 1) Bright 34.5C horizontal ceiling LED light bar (top-left y=2..18, x=4..60)
+L0321 |         # 2) Second 32.5C horizontal upper-wall light strip (y=26..42, x=4..50)
+L0322 |         # 3) 30.2C uniform ceiling downlight (top-right y=3..24, x=118..138)
+L0323 |         # 4) ONE genuine human standing/seated in lower-center (cx=80, cy=82)
+L0324 |         for _ in range(8):
+L0325 |             img = render_synthetic_temp_frame(
+L0326 |                 [SimPerson(cx=80.0, cy=82.0, posture="standing", head_temp_c=34.2)],
+L0327 |                 include_ceiling_lamp=False,
+L0328 |                 rng=rng,
+L0329 |             )
+L0330 |             # Inject 3 hot non-human fixtures into the upper ceiling region
+L0331 |             img[2:18, 4:60] = np.maximum(img[2:18, 4:60], 33.8)
+L0332 |             img[26:42, 4:50] = np.maximum(img[26:42, 4:50], 32.0)
+L0333 |             img[3:24, 118:138] = np.maximum(img[3:24, 118:138], 30.2)
+L0334 | 
+L0335 |             dets = det.detect(img, dt_s=0.15)
+L0336 |             m = matte.extract(img, det, dets)
+L0337 | 
+L0338 |         # Must detect ONLY the 1 genuine human, rejecting all 3 ceiling fixtures
+L0339 |         self.assertEqual(len(dets), 1)
+L0340 |         self.assertGreater(dets[0].cy, 55.0)
+L0341 |         self.assertGreater(dets[0].contour_score, 0.5)

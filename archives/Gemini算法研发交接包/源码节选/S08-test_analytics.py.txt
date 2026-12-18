@@ -1,0 +1,90 @@
+【S08】合成输入与测试断言
+原文件  tests_unit/test_analytics.py
+当前版本没有索引 23 的姿态变化测试，也没有针对该索引的姿态断言。这里的合成跌倒断言检查累计确认一次和确认事件存在。固定种子复核的具体帧号另见 D07，不能写成这些断言的预期值。
+阅读时区分输入构造和断言。省略导入、其他用例、混合用例的名称及无关部分。本次整理未运行测试。
+原文行号从 1 起算，包含首尾。未列出的行均省略。仅供阅读和引用，不能单独运行。
+
+[S08 | tests_unit/test_analytics.py | L47-L66] TestThermalAnalytics.test_connected_components_and_hungarian
+L0047 | class TestThermalAnalytics(unittest.TestCase):
+L0048 |     def test_connected_components_and_hungarian(self) -> None:
+L0049 |         mask = np.zeros((20, 20), dtype=bool)
+L0050 |         mask[2:6, 2:6] = True
+L0051 |         mask[12:16, 10:15] = True
+L0052 |         # Diagonal bridge connects to component 1 under 8-connectivity
+L0053 |         mask[6, 6] = True
+L0054 |         labels, n = connected_components_rle(mask)
+L0055 |         self.assertEqual(n, 2)
+L0056 |         self.assertEqual(int((labels == 1).sum()), 17)
+L0057 |         self.assertEqual(int((labels == 2).sum()), 20)
+L0058 | 
+L0059 |         cost = np.array([
+L0060 |             [10.0, 2.0, 8.0],
+L0061 |             [1.0, 9.0, 7.0],
+L0062 |             [6.0, 5.0, 0.5],
+L0063 |         ])
+L0064 |         r, c = linear_sum_assignment_pure(cost)
+L0065 |         pairs = dict(zip(r, c))
+L0066 |         self.assertEqual(pairs, {0: 1, 1: 0, 2: 2})
+
+[S08 | tests_unit/test_analytics.py | L68-L87] test_detector_rejects_ceiling_lamp_and_splits_close_pair
+L0068 |     def test_detector_rejects_ceiling_lamp_and_splits_close_pair(self) -> None:
+L0069 |         cfg = AnalyticsConfig(mount_mode="side_angled", bed_roi=DEFAULT_SCENARIO_BED)
+L0070 |         det = ThermalHumanDetector(cfg)
+L0071 | 
+L0072 |         # Empty room with warm ceiling lamp -> 0 humans
+L0073 |         empty_img = render_synthetic_temp_frame([], include_ceiling_lamp=True, rng=np.random.default_rng(1))
+L0074 |         self.assertEqual(len(det.detect(empty_img, dt_s=0.2)), 0)
+L0075 | 
+L0076 |         # Two closely standing people whose shoulders touch -> must split into 2 humans
+L0077 |         pair_img = render_synthetic_temp_frame(
+L0078 |             [
+L0079 |                 SimPerson(cx=64.0, cy=72.0, posture="standing", head_temp_c=34.5),
+L0080 |                 SimPerson(cx=90.0, cy=72.0, posture="standing", head_temp_c=34.2),
+L0081 |             ],
+L0082 |             include_ceiling_lamp=True,
+L0083 |             rng=np.random.default_rng(2),
+L0084 |         )
+L0085 |         dets = det.detect(pair_img, dt_s=0.2)
+L0086 |         self.assertEqual(len(dets), 2)
+L0087 |         self.assertLess(dets[0].cx, dets[1].cx)
+
+[S08 | tests_unit/test_analytics.py | L202-L205] TestThermalAnalytics 合成跌倒用例中 generate_scenario_frames 与 process_frame
+L0202 |         raw_frames, cfg = generate_scenario_frames("sim_ltc_fall_emergency")
+L0203 |         pipe = ThermalAnalyticsPipeline(cfg)
+L0204 |         for i, raw in enumerate(raw_frames):
+L0205 |             pipe.process_frame(parse_spi_frame(raw, verify_crc=False), frame_index=i)
+
+[S08 | tests_unit/test_analytics.py | L209-L210] TestThermalAnalytics 同一用例的确认计数与事件断言
+L0209 |         self.assertEqual(pipe.fall.confirmed_falls_total, 1)
+L0210 |         self.assertIn("FALL_CONFIRMED", [e.event_type for e in pipe._events])
+
+[S08 | tests_unit/test_analytics.py | L313-L341] test_contour_filter_rejects_ceiling_light_bars_and_downlights_keeps_humans 检测部分
+L0313 |     def test_contour_filter_rejects_ceiling_light_bars_and_downlights_keeps_humans(self) -> None:
+L0314 |         cfg = AnalyticsConfig(mount_mode="side_angled")
+L0315 |         det = ThermalHumanDetector(cfg)
+L0316 |         matte = PersonMatteExtractor(cfg)
+L0317 |         rng = np.random.default_rng(77)
+L0318 | 
+L0319 |         # Construct realistic room scene containing:
+L0320 |         # 1) Bright 34.5C horizontal ceiling LED light bar (top-left y=2..18, x=4..60)
+L0321 |         # 2) Second 32.5C horizontal upper-wall light strip (y=26..42, x=4..50)
+L0322 |         # 3) 30.2C uniform ceiling downlight (top-right y=3..24, x=118..138)
+L0323 |         # 4) ONE genuine human standing/seated in lower-center (cx=80, cy=82)
+L0324 |         for _ in range(8):
+L0325 |             img = render_synthetic_temp_frame(
+L0326 |                 [SimPerson(cx=80.0, cy=82.0, posture="standing", head_temp_c=34.2)],
+L0327 |                 include_ceiling_lamp=False,
+L0328 |                 rng=rng,
+L0329 |             )
+L0330 |             # Inject 3 hot non-human fixtures into the upper ceiling region
+L0331 |             img[2:18, 4:60] = np.maximum(img[2:18, 4:60], 33.8)
+L0332 |             img[26:42, 4:50] = np.maximum(img[26:42, 4:50], 32.0)
+L0333 |             img[3:24, 118:138] = np.maximum(img[3:24, 118:138], 30.2)
+L0334 | 
+L0335 |             dets = det.detect(img, dt_s=0.15)
+L0336 |             m = matte.extract(img, det, dets)
+L0337 | 
+L0338 |         # Must detect ONLY the 1 genuine human, rejecting all 3 ceiling fixtures
+L0339 |         self.assertEqual(len(dets), 1)
+L0340 |         self.assertGreater(dets[0].cy, 55.0)
+L0341 |         self.assertGreater(dets[0].contour_score, 0.5)

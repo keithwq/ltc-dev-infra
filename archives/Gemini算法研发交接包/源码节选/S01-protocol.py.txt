@@ -1,0 +1,79 @@
+【S01】帧解码
+原文件  src/thermal_kit/protocol.py
+阅读用途  核对温标、字节序、时钟和 CRC。省去帧对象其余字段、非必要元数据、含实例信息的注释、序列统计。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S01 | src/thermal_kit/protocol.py | L12-L19] 帧常量
+L0012 | WIDTH = 160
+L0013 | HEIGHT = 120
+L0014 | PIXEL_COUNT = WIDTH * HEIGHT
+L0015 | HEADER_WORDS = 160
+L0016 | HEADER_BYTES = HEADER_WORDS * 2  # 320 bytes
+L0017 | PIXEL_BYTES = PIXEL_COUNT * 2  # 38,400 bytes
+L0018 | SPI_FRAME_BYTES = HEADER_BYTES + PIXEL_BYTES  # 38,720 bytes
+L0019 | KELVIN_OFFSET = 273.15
+
+[S01 | src/thermal_kit/protocol.py | L60-L62] ThermalFrame 像素与校验字段
+L0060 |     pixels_dk: np.ndarray  # uint16 (120, 160), native endianness, unit 0.1 K (deci-Kelvin)
+L0061 |     crc_actual: int
+L0062 |     crc_ok: bool
+
+[S01 | src/thermal_kit/protocol.py | L66-L69] ThermalFrame.temp_c
+L0066 |     @property
+L0067 |     def temp_c(self) -> np.ndarray:
+L0068 |         """Return 2D float32 temperature array in degrees Celsius, shape (120, 160)."""
+L0069 |         return self.pixels_dk.astype(np.float32) * 0.1 - KELVIN_OFFSET
+
+[S01 | src/thermal_kit/protocol.py | L97-L97] compute_pixel_crc16 签名
+L0097 | def compute_pixel_crc16(pixels_u16: np.ndarray) -> int:
+
+[S01 | src/thermal_kit/protocol.py | L104-L105] compute_pixel_crc16 计算
+L0104 |     le_bytes = np.ascontiguousarray(pixels_u16, dtype="<u2").tobytes()
+L0105 |     return binascii.crc_hqx(le_bytes, 0xFFFF)
+
+[S01 | src/thermal_kit/protocol.py | L108-L112] parse_spi_frame 参数节选
+L0108 | def parse_spi_frame(
+L0109 |     raw: bytes | bytearray | memoryview,
+L0110 |     *,
+L0111 |     verify_crc: bool = True,
+L0112 |     received_at: float | None = None,
+
+[S01 | src/thermal_kit/protocol.py | L114-L123] parse_spi_frame 长度与解码
+L0114 | ) -> ThermalFrame:
+L0115 |     """Decode a 38,720-byte big-endian MI1602/MI48xx SPI binary frame."""
+L0116 |     raw_bytes = bytes(raw)
+L0117 |     if len(raw_bytes) != SPI_FRAME_BYTES:
+L0118 |         raise ValueError(
+L0119 |             f"Invalid MI1602 SPI frame size: expected {SPI_FRAME_BYTES} bytes, got {len(raw_bytes)}"
+L0120 |         )
+L0121 | 
+L0122 |     hdr = np.frombuffer(raw_bytes, dtype=">u2", count=HEADER_WORDS, offset=0)
+L0123 |     pixels_be = np.frombuffer(raw_bytes, dtype=">u2", count=PIXEL_COUNT, offset=HEADER_BYTES)
+
+[S01 | src/thermal_kit/protocol.py | L125-L134] parse_spi_frame 矩阵与帧头节选
+L0125 |     pixels_dk = np.array(pixels_be, dtype=np.uint16, copy=True).reshape((HEIGHT, WIDTH))
+L0126 | 
+L0127 |     header = FrameHeader(
+L0128 |         frame_counter=int(hdr[0]),
+L0129 |         vdd_v=int(hdr[1]) / 10000.0,
+L0130 |         die_temp_c=int(hdr[2]) / 100.0 - KELVIN_OFFSET,
+L0131 |         timestamp_ms=(int(hdr[4]) << 16) | int(hdr[3]),
+L0132 |         max_temp_c=int(hdr[5]) / 10.0 - KELVIN_OFFSET,
+L0133 |         min_temp_c=int(hdr[6]) / 10.0 - KELVIN_OFFSET,
+L0134 |         crc_expected=int(hdr[7]),
+
+[S01 | src/thermal_kit/protocol.py | L141-L154] parse_spi_frame 校验与返回字段节选
+L0141 |     )
+L0142 | 
+L0143 |     if verify_crc:
+L0144 |         crc_actual = compute_pixel_crc16(pixels_dk)
+L0145 |         crc_ok = crc_actual == header.crc_expected
+L0146 |     else:
+L0147 |         crc_actual = header.crc_expected
+L0148 |         crc_ok = True
+L0149 | 
+L0150 |     return ThermalFrame(
+L0151 |         raw=raw_bytes,
+L0152 |         header=header,
+L0153 |         pixels_dk=pixels_dk,
+L0154 |         crc_actual=crc_actual,

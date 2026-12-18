@@ -1,0 +1,604 @@
+【S03】人体检测与拆分
+原文件  src/thermal_kit/analytics/detector.py
+阅读用途  定位前景、热源过滤、粘连拆分、特征计算。省去导入、对象初始化、数据类、基础滤波与连通域实现。
+范围按原文件从 1 起算，包含首尾。L 前缀为定位标记。未列出的行均省略，片段不能单独运行。
+
+[S03 | src/thermal_kit/analytics/detector.py | L212-L236] _compute_orientation_deg
+L0212 | def _compute_orientation_deg(ys: np.ndarray, xs: np.ndarray) -> float:
+L0213 |     """Return principal-axis tilt angle in degrees from vertical (0=upright, 90=horizontal)."""
+L0214 |     if len(xs) < 6:
+L0215 |         return 0.0
+L0216 |     dx = xs.astype(np.float64) - float(xs.mean())
+L0217 |     dy = ys.astype(np.float64) - float(ys.mean())
+L0218 |     cxx = float(np.dot(dx, dx))
+L0219 |     cyy = float(np.dot(dy, dy))
+L0220 |     cxy = float(np.dot(dx, dy))
+L0221 |     # Skip nearly circular blobs (angle unreliable)
+L0222 |     trace = cxx + cyy
+L0223 |     if trace < 1e-6:
+L0224 |         return 0.0
+L0225 |     disc = math.hypot(cxx - cyy, 2.0 * cxy)
+L0226 |     lam1 = 0.5 * (trace + disc)
+L0227 |     lam2 = max(1e-6, 0.5 * (trace - disc))
+L0228 |     if lam1 / lam2 < 1.25:
+L0229 |         return 45.0
+L0230 |     # Eigenvector for largest eigenvalue lam1
+L0231 |     angle_from_x = 0.5 * math.atan2(2.0 * cxy, cxx - cyy)
+L0232 |     # Convert angle from x-axis to angle from y-axis (vertical) in [0, 90]
+L0233 |     vx = math.cos(angle_from_x)
+L0234 |     vy = math.sin(angle_from_x)
+L0235 |     tilt_rad = math.atan2(abs(vx), abs(vy))
+L0236 |     return math.degrees(tilt_rad)
+
+[S03 | src/thermal_kit/analytics/detector.py | L239-L245] _bed_mask_from_roi
+L0239 | def _bed_mask_from_roi(bed_roi: BedROI | None) -> np.ndarray | None:
+L0240 |     if bed_roi is None:
+L0241 |         return None
+L0242 |     r = bed_roi.normalized()
+L0243 |     m = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0244 |     m[r.y0 : r.y1 + 1, r.x0 : r.x1 + 1] = True
+L0245 |     return m
+
+[S03 | src/thermal_kit/analytics/detector.py | L248-L407] evaluate_human_contour
+L0248 | def evaluate_human_contour(
+L0249 |     comp_mask: np.ndarray,
+L0250 |     t_med: np.ndarray,
+L0251 |     *,
+L0252 |     mount_mode: str,
+L0253 |     floor_zone_y_ratio: float,
+L0254 |     bed_overlap: float,
+L0255 |     core_floor: float,
+L0256 |     mean_still_age: float = 0.0,
+L0257 |     mean_motion: float = 1.0,
+L0258 | ) -> tuple[bool, float, str]:
+L0259 |     """Evaluate whether a thermal blob conforms to a plausible human silhouette & anatomy.
+L0260 | 
+L0261 |     Distinguishes genuine humans (standing, sitting, head+shoulders close-up, outstretched arms,
+L0262 |     lying in bed, fallen on floor) from non-human thermal interferences such as:
+L0263 |     - Ceiling LED strips / fluorescent light bars (elongated upper-frame horizontal/tilted bars)
+L0264 |     - Recessed ceiling downlights / spotlights (shallow top-glued uniform warm spots)
+L0265 |     - Rigid boxy appliances / monitors / heaters (high rectangular extent, flat width profile,
+L0266 |       uniform internal temperature, motionless)
+L0267 |     - Thin heating pipes / structural beams
+L0268 | 
+L0269 |     Returns (accepted, contour_score_0_to_1, reject_reason).
+L0270 |     """
+L0271 |     ys, xs = np.where(comp_mask)
+L0272 |     area = len(xs)
+L0273 |     if area < 12:
+L0274 |         return False, 0.0, "too_small"
+L0275 | 
+L0276 |     x0, x1 = int(xs.min()), int(xs.max())
+L0277 |     y0, y1 = int(ys.min()), int(ys.max())
+L0278 |     bw = max(1, x1 - x0 + 1)
+L0279 |     bh = max(1, y1 - y0 + 1)
+L0280 |     ar = bw / float(bh)
+L0281 |     extent = area / float(bw * bh)
+L0282 |     orient = _compute_orientation_deg(ys, xs)
+L0283 |     cy = float(ys.mean())
+L0284 |     cy_norm = cy / float(HEIGHT)
+L0285 |     y1_norm = y1 / float(HEIGHT)
+L0286 | 
+L0287 |     # Row-width silhouette profile: top 25% (head crown), middle 33% (torso), bottom 25% (shoulders/base)
+L0288 |     sub = comp_mask[y0 : y1 + 1, x0 : x1 + 1]
+L0289 |     row_w = sub.sum(axis=1).astype(np.float32)
+L0290 |     h = len(row_w)
+L0291 |     w_top = float(row_w[: max(1, h // 4)].mean()) / bw
+L0292 |     w_mid = float(row_w[h // 3 : max(h // 3 + 1, (2 * h) // 3)].mean()) / bw
+L0293 |     w_bot = float(row_w[max(0, (3 * h) // 4) :].mean()) / bw
+L0294 | 
+L0295 |     temps = t_med[ys, xs]
+L0296 |     max_t = float(temps.max())
+L0297 |     p95_t = float(np.percentile(temps, 95))
+L0298 |     p25_t = float(np.percentile(temps, 25))
+L0299 |     t_spread = p95_t - p25_t
+L0300 | 
+L0301 |     # Universal extreme thin strip / pipe / slit rejection
+L0302 |     if min(bw, bh) < 6 and max(bw, bh) > 22:
+L0303 |         return False, 0.05, "thin_linear_strip"
+L0304 |     if ar > 4.2 or ar < 0.14:
+L0305 |         return False, 0.08, "extreme_aspect_ratio"
+L0306 | 
+L0307 |     if mount_mode == "top_down":
+L0308 |         # Overhead view: humans appear as compact ovals/head+shoulders (not long rigid bars)
+L0309 |         if ar > 3.2 or ar < 0.30:
+L0310 |             return False, 0.12, "topdown_elongated_bar"
+L0311 |         if bed_overlap < 0.15 and extent >= 0.84 and min(w_top, w_mid, w_bot) >= 0.78 and t_spread < 2.2 and mean_still_age > 5.0:
+L0312 |             return False, 0.15, "topdown_rigid_box_fixture"
+L0313 |         shape_s = 1.0 - min(0.6, abs(math.log(max(0.25, ar))) * 0.45)
+L0314 |         therm_s = float(np.clip((t_spread - 1.0) / 4.0, 0.2, 1.0))
+L0315 |         score = float(np.clip(0.55 * shape_s + 0.45 * therm_s, 0.0, 1.0))
+L0316 |         return True, score, ""
+L0317 | 
+L0318 |     # ---- side_angled camera geometry & anatomical human silhouette verification ----
+L0319 |     floor_y = floor_zone_y_ratio * HEIGHT
+L0320 |     is_bed = bed_overlap >= 0.18
+L0321 |     is_floor_lying = (y1 >= floor_y) and (cy >= 0.54 * HEIGHT)
+L0322 |     can_be_horizontal = is_bed or is_floor_lying
+L0323 |     # Head-above-shoulder/arm taper: genuine upright/seated human extending an arm sideways
+L0324 |     # has a distinct narrow head crown on top and wider shoulder/arm body below (low extent)
+L0325 |     has_head_shoulder_taper = (w_top <= max(w_mid, w_bot) * 0.72) and (extent <= 0.74)
+L0326 | 
+L0327 |     # Rule C1: Ceiling / upper-half non-human fixtures (LED strips, fluorescent tubes, downlights)
+L0328 |     if not is_bed and y1_norm < 0.56:
+L0329 |         # C1a: Horizontal / tilted bar hovering in upper half of room (ceiling light strips / AC vents)
+L0330 |         if (ar >= 1.52 or orient >= 58.0) and not (y1_norm >= 0.48 and has_head_shoulder_taper):
+L0331 |             return False, 0.06, "upper_horizontal_bar"
+L0332 |         # C1b: Top-heavy inverted profile pinned near ceiling
+L0333 |         if y0 <= 14 and w_top >= 0.62 and w_top > w_bot * 1.22:
+L0334 |             return False, 0.10, "ceiling_top_heavy_fixture"
+L0335 |         # C1c: Compact ceiling-glued downlight / spotlight (shallow top blob with flat/cooler profile
+L0336 |         # or static fixture behavior; preserves a tall/occluded person's hot 33C+ head with facial contrast!)
+L0337 |         if y0 <= 8 and y1_norm < 0.42 and bh <= 44:
+L0338 |             is_flat_or_cool_lamp = (max_t < 31.8) or (t_spread < 2.4) or (w_top >= 0.72)
+L0339 |             is_static_lamp = (mean_still_age > 3.5) and (mean_motion < 0.45)
+L0340 |             if is_flat_or_cool_lamp or is_static_lamp:
+L0341 |                 return False, 0.08, "ceiling_glued_fixture"
+L0342 |         # C1d: Small uniform-temperature spotlight/downlight floating in upper ceiling band
+L0343 |         if y1_norm < 0.40 and t_spread < 2.6 and area < 620:
+L0344 |             return False, 0.14, "ceiling_uniform_downlight"
+L0345 | 
+L0346 |     # Rule C2: Non-bed, non-floor wide horizontal bar without human head-shoulder taper
+L0347 |     if not can_be_horizontal and ar >= 2.15 and not has_head_shoulder_taper:
+L0348 |         return False, 0.14, "midair_horizontal_bar"
+L0349 | 
+L0350 |     # Rule C3: Rigid rectangular slab/box appliance (monitor, panel heater, router)
+L0351 |     is_boxy_slab = extent >= 0.78 and min(w_top, w_mid, w_bot) >= 0.72 and w_top >= 0.74
+L0352 |     if not is_bed and is_boxy_slab and t_spread < 2.6:
+L0353 |         if y1_norm < 0.64 or (mean_still_age > 5.0 and mean_motion < 0.45):
+L0354 |             return False, 0.16, "rigid_rectangular_appliance"
+L0355 | 
+L0356 |     # Rule C4: Multi-cue human contour score (0..1)
+L0357 |     # 1) Silhouette profile score
+L0358 |     if can_be_horizontal and ar >= 1.15:
+L0359 |         # Lying in bed or fallen on floor: allow horizontal aspect ratio
+L0360 |         profile_score = 0.82 if extent <= 0.82 else 0.65
+L0361 |     elif has_head_shoulder_taper:
+L0362 |         profile_score = 0.96
+L0363 |     elif 0.28 <= ar <= 1.45:
+L0364 |         # Upright standing / close-up head+shoulders / seated torso
+L0365 |         taper_bonus = 0.15 if w_top < max(w_mid, w_bot) * 0.92 else 0.0
+L0366 |         profile_score = min(1.0, 0.74 + taper_bonus - (0.22 if is_boxy_slab else 0.0))
+L0367 |     else:
+L0368 |         profile_score = 0.45
+L0369 | 
+L0370 |     if y0 <= 10 and y1_norm < 0.55 and w_top > w_bot * 1.15:
+L0371 |         profile_score *= 0.45
+L0372 | 
+L0373 |     # 2) Internal anatomical thermal structure score (skin core vs clothing/hair gradient)
+L0374 |     # Note: small/distant faces or synthetic uniform blobs have moderate spread (~1.5-2.5C)
+L0375 |     spread_score = float(np.clip((t_spread - 0.6) / 4.2, 0.22, 1.0))
+L0376 |     core_bonus = float(np.clip((max_t - (core_floor - 1.0)) / 5.0, 0.25, 1.0))
+L0377 |     thermal_score = 0.60 * spread_score + 0.40 * core_bonus
+L0378 | 
+L0379 |     # 3) Vertical room plausibility (penalize hovering near top ceiling without lower-body support)
+L0380 |     if is_bed or y1_norm >= 0.55:
+L0381 |         spatial_score = 1.0
+L0382 |     elif y1_norm >= 0.42:
+L0383 |         spatial_score = 0.72
+L0384 |     else:
+L0385 |         spatial_score = 0.35
+L0386 | 
+L0387 |     # 4) Organic extent score (penalize ultra-sparse speckles or rigid full rectangles)
+L0388 |     if 0.30 <= extent <= 0.78:
+L0389 |         extent_score = 1.0
+L0390 |     elif extent > 0.78:
+L0391 |         extent_score = max(0.35, 1.0 - (extent - 0.78) * 2.5)
+L0392 |     else:
+L0393 |         extent_score = max(0.45, extent / 0.30)
+L0394 | 
+L0395 |     contour_score = float(
+L0396 |         np.clip(
+L0397 |             0.38 * profile_score + 0.28 * thermal_score + 0.22 * spatial_score + 0.12 * extent_score,
+L0398 |             0.0,
+L0399 |             1.0,
+L0400 |         )
+L0401 |     )
+L0402 | 
+L0403 |     # Extra guard: borderline contour shape that stays completely rigid for > 8s outside bed
+L0404 |     if not is_bed and contour_score < 0.60 and mean_still_age > 8.0 and mean_motion < 0.38 and y1_norm < 0.70:
+L0405 |         return False, contour_score * 0.5, "static_borderline_fixture"
+L0406 | 
+L0407 |     return True, contour_score, ""
+
+[S03 | src/thermal_kit/analytics/detector.py | L445-L636] ThermalHumanDetector.detect
+L0445 |     def detect(self, temp_c: np.ndarray, dt_s: float = 0.2) -> list[Detection]:
+L0446 |         """Run human thermal detection on one (120, 160) float32 Celsius frame."""
+L0447 |         dt = float(np.clip(dt_s, 0.02, 2.0))
+L0448 |         self.elapsed_s += dt
+L0449 | 
+L0450 |         # 1. Denoise MI1602 single-pixel spikes
+L0451 |         t_med = median_filter_3x3(temp_c.astype(np.float32, copy=False))
+L0452 |         t_amb = float(np.percentile(t_med, 25))
+L0453 |         self.last_ambient_c = t_amb
+L0454 | 
+L0455 |         # 2. Initialize background safely: clamp warm pixels so anyone already in frame
+L0456 |         #    (e.g. a bedridden elderly patient present at boot) is NOT baked into background.
+L0457 |         if self.bg is None:
+L0458 |             self.bg = np.minimum(t_med, t_amb + 3.0).astype(np.float32)
+L0459 |             self.prev_temp = t_med.copy()
+L0460 |             self.prev_ambient = t_amb
+L0461 |         else:
+L0462 |             # Track global room temperature / sensor Tdie drift uniformly without absorbing humans
+L0463 |             if self.prev_ambient is not None:
+L0464 |                 amb_delta = t_amb - self.prev_ambient
+L0465 |                 if abs(amb_delta) < 1.5:
+L0466 |                     self.bg += 0.25 * amb_delta
+L0467 |             self.prev_ambient = t_amb
+L0468 | 
+L0469 |         bed_mask = _bed_mask_from_roi(self.cfg.bed_roi)
+L0470 | 
+L0471 |         # 3. Dual-path thermal foreground segmentation
+L0472 |         delta_bg = t_med - self.bg
+L0473 |         valid_upper = t_med <= self.cfg.human_temp_max_c
+L0474 | 
+L0475 |         # Dynamic clothed-torso floor adapts smoothly to cold winter rooms vs warm summer rooms
+L0476 |         torso_floor = max(min(self.cfg.human_temp_min_c, t_amb + 2.2), 19.5)
+L0477 |         core_floor = max(self.cfg.head_core_min_c, t_amb + 6.5)
+L0478 |         # Cap core_floor so hot summer rooms (e.g. 28C ambient) still detect 33C heads reliably
+L0479 |         core_floor = min(core_floor, 31.8)
+L0480 | 
+L0481 |         # Absolute radiometric skin-core path: guarantees exposed faces/heads (e.g. seated/distant person
+L0482 |         # whose background drifted) are NEVER lost even if bg partially warmed.
+L0483 |         abs_core_floor = min(max(self.cfg.head_core_min_c + 0.4, t_amb + 7.5), 32.5)
+L0484 |         abs_core_mask = (t_med >= abs_core_floor) & valid_upper & (self.static_hot_age < self.cfg.static_fixture_age_s)
+L0485 | 
+L0486 |         torso_mask = (t_med >= torso_floor) & valid_upper & (delta_bg >= self.cfg.delta_bg_thresh_c)
+L0487 |         core_mask = (
+L0488 |             ((t_med >= core_floor) & valid_upper & (delta_bg >= max(1.2, self.cfg.delta_bg_thresh_c * 0.55)))
+L0489 |             | abs_core_mask
+L0490 |         )
+L0491 | 
+L0492 |         # Blanket-covered bedridden mode inside Bed ROI
+L0493 |         if bed_mask is not None:
+L0494 |             bed_core_floor = min(max(self.cfg.bed_blanket_core_min_c, t_amb + 4.2), 29.8)
+L0495 |             bed_core_mask = bed_mask & (t_med >= bed_core_floor) & valid_upper & (delta_bg >= 1.6)
+L0496 |             core_mask = core_mask | bed_core_mask
+L0497 | 
+L0498 |         fg_raw = torso_mask | core_mask
+L0499 | 
+L0500 |         # Morphological open (kill 1-px noise) then close (bridge eyeglasses/collar gaps)
+L0501 |         fg_clean = binary_dilate_3x3(binary_erode_3x3(fg_raw))
+L0502 |         fg_clean = binary_erode_3x3(binary_dilate_3x3(fg_clean))
+L0503 | 
+L0504 |         # 4. Connected components & human-plausibility verification
+L0505 |         labels, n_comp = connected_components_rle(fg_clean)
+L0506 |         # Two-pass 5x5 Gaussian creates a smooth head dome (bridges eyeglasses cold spots cleanly)
+L0507 |         t_smooth = gaussian_smooth_5x5(gaussian_smooth_5x5(t_med)) if n_comp > 0 else t_med
+L0508 |         frame_diff = np.abs(t_med - self.prev_temp) if self.prev_temp is not None else np.zeros_like(t_med)
+L0509 | 
+L0510 |         confirmed_human_mask = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0511 |         rejected_fixture_mask = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0512 |         rejected_contour_count = 0
+L0513 |         detections: list[Detection] = []
+L0514 | 
+L0515 |         for cid in range(1, n_comp + 1):
+L0516 |             comp_mask = labels == cid
+L0517 |             area = int(comp_mask.sum())
+L0518 |             if area < self.cfg.min_blob_area or area > self.cfg.max_blob_area:
+L0519 |                 continue
+L0520 | 
+L0521 |             comp_temps = t_med[comp_mask]
+L0522 |             max_t = float(comp_temps.max())
+L0523 |             p95_t = float(np.percentile(comp_temps, 95))
+L0524 |             core_px = int((core_mask & comp_mask).sum())
+L0525 |             bed_ov = float((comp_mask & bed_mask).sum() / area) if bed_mask is not None else 0.0
+L0526 | 
+L0527 |             # Reject static non-human warm fixtures (e.g. ceiling lamp max~26.5C, p95~24.5C)
+L0528 |             has_head_core = (core_px >= 4 and max_t >= core_floor) or (p95_t >= core_floor - 0.4)
+L0529 |             has_bed_blanket_core = (bed_ov >= 0.25 and p95_t >= min(max(self.cfg.bed_blanket_core_min_c, t_amb + 4.0), 29.5))
+L0530 | 
+L0531 |             if not has_head_core and not has_bed_blanket_core:
+L0532 |                 continue
+L0533 | 
+L0534 |             # Reject overly rigid, low-peak non-bed fixtures that have stayed completely still
+L0535 |             # for > static_fixture_age_s without genuine human face-core temperature (>= 31.2C).
+L0536 |             mean_age = float(self.static_hot_age[comp_mask].mean())
+L0537 |             mean_raw_still = float(self.raw_still_age[comp_mask].mean())
+L0538 |             mean_motion = float(frame_diff[comp_mask].mean())
+L0539 |             if bed_ov < 0.15 and max_t < 31.0 and max(mean_age, mean_raw_still) > self.cfg.static_fixture_age_s and mean_motion < 0.45:
+L0540 |                 rejected_fixture_mask |= comp_mask
+L0541 |                 continue
+L0542 | 
+L0543 |             # Human Silhouette & Contour Verifier (filters out ceiling LED bars, downlights,
+L0544 |             # rigid boxy monitors/appliances & non-human heat interferences)
+L0545 |             contour_score = 1.0
+L0546 |             if self.cfg.contour_filter_enabled:
+L0547 |                 ok_contour, contour_score, _reason = evaluate_human_contour(
+L0548 |                     comp_mask,
+L0549 |                     t_med,
+L0550 |                     mount_mode=self.cfg.mount_mode,
+L0551 |                     floor_zone_y_ratio=self.cfg.floor_zone_y_ratio,
+L0552 |                     bed_overlap=bed_ov,
+L0553 |                     core_floor=core_floor,
+L0554 |                     mean_still_age=mean_raw_still,
+L0555 |                     mean_motion=mean_motion,
+L0556 |                 )
+L0557 |                 if not ok_contour or contour_score < self.cfg.min_contour_score:
+L0558 |                     rejected_fixture_mask |= comp_mask
+L0559 |                     rejected_contour_count += 1
+L0560 |                     continue
+L0561 | 
+L0562 |             ys, xs = np.where(comp_mask)
+L0563 |             x0, x1 = int(xs.min()), int(xs.max())
+L0564 |             y0, y1 = int(ys.min()), int(ys.max())
+L0565 |             bw = x1 - x0 + 1
+L0566 | 
+L0567 |             # 5. Head-peak guided splitting for merged multi-person blobs
+L0568 |             if area >= self.cfg.split_min_area and bw >= 34:
+L0569 |                 split_dets = self._split_if_multi_person(
+L0570 |                     comp_mask, t_med, t_smooth, bed_mask, core_floor, t_amb
+L0571 |                 )
+L0572 |             else:
+L0573 |                 split_dets = []
+L0574 | 
+L0575 |             if split_dets:
+L0576 |                 for sd in split_dets:
+L0577 |                     sd.contour_score = contour_score
+L0578 |                 detections.extend(split_dets)
+L0579 |                 confirmed_human_mask |= comp_mask
+L0580 |             else:
+L0581 |                 det = self._build_detection(
+L0582 |                     comp_mask, t_med, t_smooth, bed_mask, t_amb, is_split=False, contour_score=contour_score
+L0583 |                 )
+L0584 |                 if det is not None:
+L0585 |                     detections.append(det)
+L0586 |                     confirmed_human_mask |= comp_mask
+L0587 | 
+L0588 |         self.last_fg_pixel_count = int(confirmed_human_mask.sum())
+L0589 |         self.last_rejected_contour_count = rejected_contour_count
+L0590 |         self.last_t_med = t_med
+L0591 |         self.last_frame_diff = frame_diff
+L0592 |         self.last_confirmed_human_mask = confirmed_human_mask
+L0593 | 
+L0594 |         # 6. Selective background & static-heat age update
+L0595 |         # Dilate confirmed human mask twice (~2 px halo) so clothed torsos/shoulders around
+L0596 |         # a seated or bedridden human NEVER bleed into the background model!
+L0597 |         protected_mask = binary_dilate_3x3(binary_dilate_3x3(confirmed_human_mask))
+L0598 |         # Protect warm cores EXCEPT explicitly contour-rejected non-human fixtures so ceiling
+L0599 |         # lights/bars quickly absorb into bg instead of staying deadlocked forever!
+L0600 |         fixture_dilated = binary_dilate_3x3(rejected_fixture_mask) if rejected_fixture_mask.any() else rejected_fixture_mask
+L0601 |         warm_protect = protected_mask | (((t_med >= core_floor) & valid_upper) & (~fixture_dilated))
+L0602 | 
+L0603 |         still_mask = frame_diff < 0.55
+L0604 |         self.raw_still_age = np.where(
+L0605 |             (frame_diff < 0.48) & (t_med > t_amb + 2.5),
+L0606 |             np.minimum(self.raw_still_age + dt, 120.0),
+L0607 |             np.maximum(self.raw_still_age - dt * 2.5, 0.0),
+L0608 |         )
+L0609 |         self.static_hot_age = np.where(
+L0610 |             still_mask & (t_med > t_amb + 2.5) & (~protected_mask),
+L0611 |             np.minimum(self.static_hot_age + dt, 120.0),
+L0612 |             np.maximum(self.static_hot_age - dt * 2.0, 0.0),
+L0613 |         )
+L0614 |         # Accelerate static_hot_age on contour-rejected fixtures so abs_core_mask drops them cleanly
+L0615 |         if fixture_dilated.any():
+L0616 |             self.static_hot_age = np.where(
+L0617 |                 fixture_dilated & still_mask,
+L0618 |                 np.minimum(self.static_hot_age + dt * 4.0, 120.0),
+L0619 |                 self.static_hot_age,
+L0620 |             )
+L0621 | 
+L0622 |         # Background adapts ONLY on non-human pixels; rejected fixtures adapt faster up to +15C
+L0623 |         alpha = 0.08 if self.elapsed_s < self.cfg.bg_warmup_s else self.cfg.bg_alpha_steady
+L0624 |         adapt_mask = ~warm_protect
+L0625 |         bg_target = np.where(
+L0626 |             fixture_dilated,
+L0627 |             np.minimum(t_med, t_amb + 15.0),
+L0628 |             np.minimum(t_med, t_amb + 9.0),
+L0629 |         )
+L0630 |         eff_alpha = np.where(fixture_dilated & adapt_mask, max(alpha, 0.16), alpha)
+L0631 |         self.bg = np.where(adapt_mask, (1.0 - eff_alpha) * self.bg + eff_alpha * bg_target, self.bg)
+L0632 |         self.prev_temp = t_med
+L0633 | 
+L0634 |         # Sort deterministically left-to-right for stable ordering
+L0635 |         detections.sort(key=lambda d: (d.cx, d.cy))
+L0636 |         return detections
+
+[S03 | src/thermal_kit/analytics/detector.py | L638-L760] ThermalHumanDetector._split_if_multi_person
+L0638 |     def _split_if_multi_person(
+L0639 |         self,
+L0640 |         comp_mask: np.ndarray,
+L0641 |         t_med: np.ndarray,
+L0642 |         t_smooth: np.ndarray,
+L0643 |         bed_mask: np.ndarray | None,
+L0644 |         core_floor: float,
+L0645 |         t_amb: float,
+L0646 |     ) -> list[Detection]:
+L0647 |         """Split a merged thermal blob when >= 2 distinct human head peaks exist.
+L0648 | 
+L0649 |         Uses anatomical constraints for side-angled views so one person's hands/chest/glasses
+L0650 |         directly underneath their own face are NEVER misclassified as a second person.
+L0651 |         """
+L0652 |         ys, xs = np.where(comp_mask)
+L0653 |         y0, y1 = int(ys.min()), int(ys.max())
+L0654 |         x0, x1 = int(xs.min()), int(xs.max())
+L0655 |         bh = max(1, y1 - y0 + 1)
+L0656 | 
+L0657 |         sub_smooth = t_smooth[y0 : y1 + 1, x0 : x1 + 1]
+L0658 |         sub_mask = comp_mask[y0 : y1 + 1, x0 : x1 + 1]
+L0659 |         masked_temp = np.where(sub_mask, sub_smooth, -100.0)
+L0660 | 
+L0661 |         local_max = max_filter_2d(masked_temp, radius=6)
+L0662 |         comp_peak_t = float(masked_temp.max())
+L0663 |         peak_thresh = max(core_floor - 0.5, comp_peak_t - 3.2, t_amb + 7.0)
+L0664 | 
+L0665 |         cand_y, cand_x = np.where(
+L0666 |             sub_mask & (masked_temp >= peak_thresh) & (masked_temp >= local_max - 1e-4)
+L0667 |         )
+L0668 |         if len(cand_y) < 2:
+L0669 |             return []
+L0670 | 
+L0671 |         # Sort candidates by smoothed temperature descending
+L0672 |         vals = masked_temp[cand_y, cand_x]
+L0673 |         order = np.argsort(-vals)
+L0674 | 
+L0675 |         min_sep = float(self.cfg.min_head_sep_px)
+L0676 |         min_sep_sq = min_sep * min_sep
+L0677 |         selected: list[tuple[int, int, float]] = []
+L0678 | 
+L0679 |         for idx in order:
+L0680 |             py = int(cand_y[idx]) + y0
+L0681 |             px = int(cand_x[idx]) + x0
+L0682 |             pt = float(vals[idx])
+L0683 | 
+L0684 |             # In side_angled view, ignore low-altitude hotspots at the very bottom of a tall blob
+L0685 |             # (typically warm hands/lap/chest rather than a second head) unless far horizontally
+L0686 |             rel_y = (py - y0) / float(bh)
+L0687 | 
+L0688 |             too_close_or_same_body = False
+L0689 |             for sx, sy, st in selected:
+L0690 |                 dx = abs(px - sx)
+L0691 |                 dy = py - sy
+L0692 |                 dist_sq = dx * dx + dy * dy
+L0693 |                 if dist_sq < min_sep_sq:
+L0694 |                     too_close_or_same_body = True
+L0695 |                     break
+L0696 | 
+L0697 |                 if self.cfg.mount_mode == "side_angled":
+L0698 |                     # Same-person vertical suppression: hands/neck/chest below an already-found head
+L0699 |                     # have small horizontal separation (dx < 20) and sit below the primary head.
+L0700 |                     if dx < max(20, int(min_sep * 0.9)):
+L0701 |                         too_close_or_same_body = True
+L0702 |                         break
+L0703 |                     # Hands held out to the side at lower torso height (much lower & cooler than head)
+L0704 |                     if rel_y > 0.72 and dy > 16 and pt < st - 0.8:
+L0705 |                         too_close_or_same_body = True
+L0706 |                         break
+L0707 | 
+L0708 |                 # Require a genuine thermal valley OR background gap along the line between two heads
+L0709 |                 n_steps = max(8, int(math.hypot(dx, dy)))
+L0710 |                 line_x = np.linspace(sx, px, n_steps).round().astype(int)
+L0711 |                 line_y = np.linspace(sy, py, n_steps).round().astype(int)
+L0712 |                 line_vals = t_smooth[line_y, line_x]
+L0713 |                 has_bg_gap = bool(np.any(~comp_mask[line_y, line_x]))
+L0714 |                 valley_t = float(line_vals.min())
+L0715 |                 drop = min(pt, st) - valley_t
+L0716 |                 if not has_bg_gap and drop < self.cfg.head_valley_drop_c:
+L0717 |                     too_close_or_same_body = True
+L0718 |                     break
+L0719 | 
+L0720 |             if not too_close_or_same_body:
+L0721 |                 selected.append((px, py, pt))
+L0722 |                 if len(selected) >= 4:
+L0723 |                     break
+L0724 | 
+L0725 |         if len(selected) < 2:
+L0726 |             return []
+L0727 | 
+L0728 |         # Anisotropic Voronoi assignment: in side_angled view a torso hangs below its head
+L0729 |         y_weight = 0.35 if self.cfg.mount_mode == "side_angled" else 1.0
+L0730 |         n_peaks = len(selected)
+L0731 |         dists = np.empty((n_peaks, len(xs)), dtype=np.float32)
+L0732 |         xf = xs.astype(np.float32)
+L0733 |         yf = ys.astype(np.float32)
+L0734 |         for k, (hx, hy, _ht) in enumerate(selected):
+L0735 |             dx = xf - float(hx)
+L0736 |             dy = (yf - float(hy)) * y_weight
+L0737 |             if self.cfg.mount_mode == "side_angled":
+L0738 |                 above_pen = np.where(yf < float(hy) - 8.0, 180.0, 0.0)
+L0739 |             else:
+L0740 |                 above_pen = 0.0
+L0741 |             dists[k] = dx * dx + dy * dy + above_pen
+L0742 | 
+L0743 |         assign = np.argmin(dists, axis=0)
+L0744 |         results: list[Detection] = []
+L0745 |         for k in range(n_peaks):
+L0746 |             sel = assign == k
+L0747 |             if int(sel.sum()) < max(self.cfg.min_blob_area, 45):
+L0748 |                 continue
+L0749 |             sub_full = np.zeros((HEIGHT, WIDTH), dtype=bool)
+L0750 |             sub_full[ys[sel], xs[sel]] = True
+L0751 |             det = self._build_detection(
+L0752 |                 sub_full, t_med, t_smooth, bed_mask, t_amb,
+L0753 |                 is_split=True,
+L0754 |                 head_override=(float(selected[k][0]), float(selected[k][1])),
+L0755 |             )
+L0756 |             if det is not None:
+L0757 |                 results.append(det)
+L0758 | 
+L0759 |         # Only accept split if at least 2 valid persons survived
+L0760 |         return results if len(results) >= 2 else []
+
+[S03 | src/thermal_kit/analytics/detector.py | L762-L842] ThermalHumanDetector._build_detection
+L0762 |     def _build_detection(
+L0763 |         self,
+L0764 |         mask: np.ndarray,
+L0765 |         t_med: np.ndarray,
+L0766 |         t_smooth: np.ndarray,
+L0767 |         bed_mask: np.ndarray | None,
+L0768 |         t_amb: float,
+L0769 |         *,
+L0770 |         is_split: bool,
+L0771 |         head_override: tuple[float, float] | None = None,
+L0772 |         contour_score: float = 1.0,
+L0773 |     ) -> Detection | None:
+L0774 |         ys, xs = np.where(mask)
+L0775 |         area = len(xs)
+L0776 |         if area < self.cfg.min_blob_area:
+L0777 |             return None
+L0778 | 
+L0779 |         x0, x1 = int(xs.min()), int(xs.max())
+L0780 |         y0, y1 = int(ys.min()), int(ys.max())
+L0781 |         bw = max(1, x1 - x0 + 1)
+L0782 |         bh = max(1, y1 - y0 + 1)
+L0783 | 
+L0784 |         temps = t_med[ys, xs]
+L0785 |         max_t = float(temps.max())
+L0786 |         p95_t = float(np.percentile(temps, 95))
+L0787 |         mean_t = float(temps.mean())
+L0788 | 
+L0789 |         # Thermal-weighted centroid focuses stably on core body rather than noisy periphery
+L0790 |         weights = np.maximum(0.2, temps - t_amb)
+L0791 |         w_sum = float(weights.sum())
+L0792 |         cx = float(np.dot(xs, weights) / w_sum)
+L0793 |         cy = float(np.dot(ys, weights) / w_sum)
+L0794 | 
+L0795 |         if head_override is not None:
+L0796 |             hx, hy = head_override
+L0797 |         else:
+L0798 |             sm_vals = t_smooth[ys, xs]
+L0799 |             # Prefer hottest pixel in upper 55% of blob in side_angled view if close to max
+L0800 |             top_cut = y0 + bh * 0.58
+L0801 |             upper_idx = np.where(ys <= top_cut)[0]
+L0802 |             best_all = int(np.argmax(sm_vals))
+L0803 |             if self.cfg.mount_mode == "side_angled" and len(upper_idx) > 0:
+L0804 |                 best_up_rel = int(np.argmax(sm_vals[upper_idx]))
+L0805 |                 best_up = int(upper_idx[best_up_rel])
+L0806 |                 if sm_vals[best_up] >= sm_vals[best_all] - 1.2:
+L0807 |                     hx, hy = float(xs[best_up]), float(ys[best_up])
+L0808 |                 else:
+L0809 |                     hx, hy = float(xs[best_all]), float(ys[best_all])
+L0810 |             else:
+L0811 |                 hx, hy = float(xs[best_all]), float(ys[best_all])
+L0812 | 
+L0813 |         aspect = bw / float(bh)
+L0814 |         orient = _compute_orientation_deg(ys, xs)
+L0815 |         bed_ov = float((mask & bed_mask).sum() / area) if bed_mask is not None else 0.0
+L0816 | 
+L0817 |         # Plausibility confidence from thermal contrast + core temperature + area
+L0818 |         contrast_score = min(1.0, max(0.0, (p95_t - t_amb - 2.5) / 10.0))
+L0819 |         core_score = min(1.0, max(0.0, (max_t - 26.0) / 8.0))
+L0820 |         area_score = min(1.0, area / 180.0)
+L0821 |         conf = float(np.clip(0.45 * core_score + 0.35 * contrast_score + 0.20 * area_score, 0.1, 0.99))
+L0822 | 
+L0823 |         return Detection(
+L0824 |             x0=x0,
+L0825 |             y0=y0,
+L0826 |             x1=x1,
+L0827 |             y1=y1,
+L0828 |             cx=cx,
+L0829 |             cy=cy,
+L0830 |             head_x=hx,
+L0831 |             head_y=hy,
+L0832 |             area=area,
+L0833 |             max_temp_c=max_t,
+L0834 |             p95_temp_c=p95_t,
+L0835 |             mean_temp_c=mean_t,
+L0836 |             aspect_ratio=aspect,
+L0837 |             orientation_deg=orient,
+L0838 |             bed_overlap=bed_ov,
+L0839 |             confidence=conf,
+L0840 |             contour_score=contour_score,
+L0841 |             is_split=is_split,
+L0842 |         )
